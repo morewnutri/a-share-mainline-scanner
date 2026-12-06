@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import argparse
 import logging
+import inspect
+import json
 import re
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -9,13 +11,13 @@ from zoneinfo import ZoneInfo
 
 import pandas as pd
 
-from .analysis import build_metric_table, score_boards
+from .analysis import build_metric_table, score_boards, calculate_board_metrics, daily_ignition, DAILY_IGNITION_WEIGHTS, IGNITION_THRESHOLDS
 from .audit import build_completeness_audit
-from .backtest import write_backtest, replay_daily_histories
+from .backtest import write_backtest, replay_daily_histories, replay_rotation_daily
 from .data import EastmoneyAkshareProvider
 from .report import write_outputs
-from .market_metrics import enrich_market_history, load_market
-from .quant_scores import add_quant_radar, add_switch_signals
+from .market_metrics import enrich_market_history, load_market, automatic_benchmark
+from .quant_scores import add_quant_radar, add_switch_signals, EXHAUSTION_WEIGHTS
 from .manual_checklist import attach_manual_checklist
 from .stock_structure import enrich_candidate_structure
 from .limit_up_surge import enrich_limit_up_surge, surge_rule
@@ -43,6 +45,8 @@ def parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--baostock-max-constituents", type=int, default=24, help="每个合成板块最多抽取的成分股数")
     p.add_argument("--backtest", action="store_true", help="基于已有快照输出火种发现能力回放评估")
+    p.add_argument("--rotation-replay", action="store_true", help="日线重建近20日榜单并比较未来5/10日客观表现")
+    p.add_argument("--rotation-replay-days", type=int, default=40, help="重建交易日数（至少30）")
     p.add_argument("--historical-replay", action="store_true", help="按历史日线逐交易日重建量化信号并回测（耗时较长）")
     p.add_argument("--exclude-regex", default=DEFAULT_EXCLUDE, help="可选的概念过滤正则；默认不主动过滤")
     p.add_argument("--research-signals", type=Path, help="已弃用：主观研究文件不参与自动评分")
@@ -83,12 +87,31 @@ def run(args: argparse.Namespace) -> dict[str, Path]:
     end = captured_at.date()
     start = end - timedelta(days=args.lookback_calendar_days)
     market_as_of = expected_close_session(pd.Timestamp(end), captured_at)
+    logging.info("CLOSE_ONLY：本次仅使用完整交易日 %s；盘中不声称实时预测", market_as_of.date())
     logging.info("扫描 %d 个板块，日期 %s 至 %s", len(boards), start, end)
     fetched = provider.get_histories(boards, start.strftime("%Y%m%d"), end.strftime("%Y%m%d"), args.workers)
     flows = provider.get_fund_flows(args.board_types) if market_as_of.date() == captured_at.date() else pd.DataFrame()
-    metrics = build_metric_table(boards, fetched.histories, flows)
+    # Isolate indicative provider snapshots before any derived score or amount-share calculation.
+    safe_boards=boards.drop(columns=["breadth","up_count","down_count","snapshot_return","snapshot_amount","snapshot_turnover","leader_stock"],errors="ignore")
+    metrics = build_metric_table(safe_boards, fetched.histories, pd.DataFrame())
+    if metrics.empty:
+        raise RuntimeError("无有效日线，不能评分")
+    if not flows.empty and "code" in flows:
+        diagnostic=flows.drop(columns=["name"],errors="ignore").copy()
+        diagnostic["code"]=diagnostic["code"].astype(str)
+        diagnostic=diagnostic.drop_duplicates(["kind","code"]).rename(columns={c:"indicative_"+c for c in diagnostic if c not in ("kind","code")})
+        metrics=metrics.merge(diagnostic,on=["kind","code"],how="left")
     market = load_market(args.market_history, args.market_reconciliation_tolerance)
+    if market.empty:
+        try:
+            market=automatic_benchmark(start,market_as_of)
+            logging.info("基准使用BaoStock沪深300；全市场成交额缺失，不计算真实成交份额")
+        except Exception as exc:
+            logging.warning("独立基准不可用，使用同源板块相对强度: %s",exc)
     metrics = enrich_market_history(metrics, fetched.histories, market)
+    metrics["snapshot_alignment"]="目录/直接资金流未核实事件日期，核心模型仅用日线"
+    metrics["scan_mode"]="CLOSE_ONLY"
+    metrics["benchmark_source"]="用户市场日线" if args.market_history else ("BaoStock CSI300" if not market.empty else "同源板块中位数")
     if args.research_signals:
         logging.warning("--research-signals 已弃用，文件内容不参与任何分数或状态判断")
     if market_as_of.date() != captured_at.date():
@@ -133,17 +156,30 @@ def run(args: argparse.Namespace) -> dict[str, Path]:
     if args.historical_replay:
         paths.update(replay_daily_histories(boards, fetched.histories, market,
                                            args.output_dir / "historical_replay"))
+    if args.rotation_replay:
+        paths.update(replay_rotation_daily(boards,fetched.histories,market,args.output_dir,count=max(30,args.rotation_replay_days)))
+    rules=pd.DataFrame([{"因子":k,"权重":v,"方向":"同源横截面高值更优"} for k,v in DAILY_IGNITION_WEIGHTS.items()])
+    rules.to_csv(args.output_dir/"新主线计算权重.csv",index=False,encoding="utf-8-sig")
+    pd.DataFrame([{"参数":k,"值":v} for k,v in IGNITION_THRESHOLDS.items()]).to_csv(args.output_dir/"新主线参数.csv",index=False,encoding="utf-8-sig")
+    pd.DataFrame([{"因子":k,"权重":v} for k,v in EXHAUSTION_WEIGHTS.items()]).to_csv(args.output_dir/"退潮风险权重.csv",index=False,encoding="utf-8-sig")
+    from .analysis import _weighted_score, _grouped_score, _rank01
+    from .quant_scores import _combine
+    functions=(calculate_board_metrics,_rank01,_weighted_score,_grouped_score,daily_ignition,score_boards,enrich_market_history,_combine,add_quant_radar,add_switch_signals,replay_rotation_daily)
+    (args.output_dir/"实际计算函数.txt").write_text("\\n\\n".join(inspect.getsource(fn) for fn in functions),encoding="utf-8")
+    audit_cols=[c for c in scored if c in ("kind","code","name","lifecycle","ignition_score","legacy_ignition_score","ignition_coverage","ignition_seed_gate","ignition_gate","ignition_absolute_gate","ignition_activity_gate","ignition_blockers","mainline_score","mainline_blockers","exhaustion_score","ret_5d","rs_5d","rs_accel_3d","historical_rank_change_3d","amount_ratio_1_prior20","amount_ratio_5_prior20","breakout_prior20_pct","drawdown_10d","price_efficiency_5d","switch_from","switch_reason","benchmark_source","scan_mode") or (c.startswith("ignition_") and c.endswith("_contribution"))]
+    scored[audit_cols].sort_values("ignition_score",ascending=False).to_csv(args.output_dir/"新主线决策明细.csv",index=False,encoding="utf-8-sig")
     print("\n=== 数据完整性 ===")
     print(audit_summary.to_string(index=False))
     print("\n=== 主要筛选条件 ===")
     print("当前主线：lifecycle = Mainline；主线分 ≥ 80、覆盖率 ≥ 65%、5日趋势 > 0、10日收益 > 0，已知广度 ≥ 45%；排除合成指数，且同源可比板块 ≥ 3。")
-    print("潜在主线：lifecycle 为 Seed 或 Ignition；火种分分别 ≥ 60/72、5日收益 < 8%，且满足轨迹数据要求。")
+    print("潜在主线：日线火种分≥60/72，覆盖≥75%，历史≥25，同源≥3，5日收益<8%、10日收益<18%，相对强度及短趋势改善；Ignition还要求绝对上行和成交活跃。无需历史快照。")
+    print("新主线权重："+json.dumps(DAILY_IGNITION_WEIGHTS,ensure_ascii=False))
     print("量化火种榜：从 Seed/Ignition 中按 ignition_score 降序展示；不额外设置分数门槛。")
     print("市场确认主线榜：从 Mainline 中按 market_confirmation_rank_score 降序展示；不额外设置分数门槛。")
     print(f"结构强势榜：火种分与主线分各前 {args.structure_candidates} 个候选尝试当日成分股验证；structure_score 非空者按分数降序展示。")
     print("横盘火种：至少 40 个交易日、20日箱体振幅 ≤ 15%、20日斜率绝对值 ≤ 0.35、60日区间位置 ≤ 55%、距60日高点 ≤ -8%；横盘观察/火种分分别 ≥ 60/70。")
     print("涨停数异常增加：" + surge_rule(args.limit_up_min_today, args.limit_up_min_increase, args.limit_up_min_ratio))
-    print("退潮/切换：按相关量化分排序；切换需要不同交易日且模型版本一致的历史快照。")
+    print("退潮/切换：旧领先板块相对强度和短趋势恶化，新候选满足点火且退潮分<60；无需快照；未证明资金迁移。")
     print("潜在漏检诊断：miss_diagnosis 非空者按 ignition_score 降序展示。")
     surge = scored[scored["limit_up_surge"]].sort_values(["limit_up_increase", "limit_up_today"], ascending=False)
     print("\n=== 涨停数异常增加的行业/概念 Top 30 ===")

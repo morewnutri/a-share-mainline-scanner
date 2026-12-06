@@ -53,7 +53,7 @@ def test_future_window_censored_and_lifecycle_required(tmp_path):
     detail, summary = evaluate_snapshots(tmp_path, top_k=1, horizon=2)
     first = detail.loc[detail["signal_date"] == pd.Timestamp("2026-09-28")].iloc[0]
     assert first["outcome"] == "success" and first["lead_time_sessions"] == 2
-    assert summary.loc[0, "censored_signals"] == 2
+    assert summary.loc[0, "censored_signals"] == 1  # current Mainline is not a new-leader alert
 
 
 def test_holiday_session_and_stock_coverage():

@@ -40,6 +40,10 @@ def enrich_limit_up_surge(scored: pd.DataFrame, provider: object, captured_at: d
     out["limit_up_increase"] = np.nan
     out["limit_up_ratio"] = np.nan
     out["limit_up_surge"] = False
+    out["limit_up_member_count"]=np.nan
+    out["limit_up_density_today"]=np.nan
+    out["limit_up_density_previous"]=np.nan
+    out["limit_up_density_change_pp"]=np.nan
     out["limit_up_status"] = "未核实"
     out["limit_up_previous_date"] = ""
     out["limit_up_membership_date"] = ""
@@ -66,6 +70,8 @@ def enrich_limit_up_surge(scored: pd.DataFrame, provider: object, captured_at: d
     def count_board(idx: object) -> tuple[object, dict[str, object]]:
         row = out.loc[idx]
         kind, code = str(row["kind"]), str(row["code"])
+        if str(row.get("目录来源","东方财富"))!="东方财富":
+            return idx, {"limit_up_status":"跨供应商成分映射未核实"}
         cache_root = getattr(provider, "cache_dir", None)
         path = (cache_root / "constituents" / captured_at.date().isoformat() /
                 f"{kind}_{code}.csv.gz") if cache_root is not None else None
@@ -90,7 +96,9 @@ def enrich_limit_up_surge(scored: pd.DataFrame, provider: object, captured_at: d
                      and (prior == 0 or ratio >= min_ratio))
             return idx, {"limit_up_today": today, "limit_up_previous": prior,
                          "limit_up_increase": increase, "limit_up_ratio": ratio,
-                         "limit_up_surge": bool(surge), "limit_up_status": "已核实"}
+                         "limit_up_surge": bool(surge), "limit_up_status": "已核实",
+                         "limit_up_member_count":len(codes),"limit_up_density_today":today/len(codes),
+                         "limit_up_density_previous":prior/len(codes),"limit_up_density_change_pp":increase/len(codes)*100}
         except Exception as exc:
             LOG.warning("%s 成分股涨停数核实失败: %s", row["name"], exc)
             return idx, {"limit_up_status": f"成分股不可用: {exc}"}

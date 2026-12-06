@@ -95,18 +95,26 @@ def enrich_candidate_structure(scored: pd.DataFrame, provider: object, candidate
     selected = set(out.nlargest(candidate_count, "ignition_score").index) | set(out.nlargest(candidate_count, "mainline_score").index)
     try:
         quotes = provider.ak.stock_zh_a_spot_em()
-        quotes["market_date"] = day
+        # A local fetch date is not a source quote timestamp. Keep unverified observations separate.
+        if "market_date" not in quotes:
+            out["structure_status"]="供应商行情无可核实事件日期/未验证"
+            return out
     except Exception as exc:
         LOG.warning("全市场个股行情不可用，跳过结构验证: %s", exc)
         return out
     try:
         pool = provider.ak.stock_zt_pool_em(date=day.strftime("%Y%m%d"))
-        pool["market_date"] = day
+        # Explicit dated endpoint is requested, but the returned pool still needs date metadata.
+        if "market_date" not in pool:
+            pool=pd.DataFrame()
     except Exception as exc:
         LOG.warning("涨停池不可用，结构分只使用上涨广度和强势股比例: %s", exc)
         pool = pd.DataFrame()
     for idx in selected:
         row = out.loc[idx]
+        if str(row.get("目录来源","东方财富"))!="东方财富" or str(row.get("history_source","")).find("合成")>=0:
+            out.at[idx,"structure_status"]="非同一目录命名空间，未验证"
+            continue
         try:
             func = provider.ak.stock_board_industry_cons_em if row["kind"] == "industry" else provider.ak.stock_board_concept_cons_em
             members = func(symbol=str(row["name"]))

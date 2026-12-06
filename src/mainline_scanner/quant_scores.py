@@ -52,6 +52,12 @@ def add_quant_radar(scored: pd.DataFrame) -> pd.DataFrame:
         x["risk_crowding"]=(c("crowding_penalty")/18).clip(0,1)
         x["exhaustion_score"], x["exhaustion_coverage"] = _combine(x, EXHAUSTION_WEIGHTS)
         x["exhaustion_rank_score"] = x["exhaustion_score"]
+        x["risk_alert"] = (x["exhaustion_coverage"] >= .75) & (x["exhaustion_score"] >= 70)
+        x["research_pool"] = np.select(
+            [x["risk_alert"] | x["lifecycle"].isin(["Decay","Crowded"]), x["lifecycle"].eq("Mainline"),
+             x["lifecycle"].eq("Ignition"), x["lifecycle"].eq("Seed")],
+            ["风险观察","当前主线","新主线形成","潜伏观察"],default="普通观察")
+        x["research_permission"] = "研究候选；无独立开仓授权"
         x["quant_phase"] = np.select(
             [x["lifecycle"].eq("Mainline"), x["lifecycle"].isin(["Seed", "Ignition"]),
              x["lifecycle"].eq("Decay")], ["确认主线", "量化火种", "退潮风险"], default="量化观察")
@@ -79,6 +85,8 @@ def add_switch_signals(scored: pd.DataFrame) -> pd.DataFrame:
             continue
         leader=prior.loc[leaders].idxmax()
         eligible=g["lifecycle"].isin(["Seed","Ignition"]) & g.get("ignition_gate",False) & (c("rs_accel_3d")>0) & (c("exhaustion_score")<60)
+        if "research_pool" in g:
+            eligible &= g["research_pool"].isin(["新主线形成","潜伏观察"])
         for idx in g.index[eligible]:
             if idx==leader:
                 continue

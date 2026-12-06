@@ -114,7 +114,7 @@ def main() -> None:
     else:
         print("全A市场日线文件缺失：自动尝试独立沪深300基准；全A真实成交占比仍缺失。")
     env["A_SHARE_CHINESE_FONT_PATH"]=str(chinese_font)
-    for filename in ("板块完整评分.csv","板块20日回放.csv","新主线客观验证汇总.csv","新主线客观验证明细.csv","实际计算函数.txt","新主线计算权重.csv","新主线参数.csv","退潮风险权重.csv","新主线决策明细.csv"):
+    for filename in ("板块完整评分.csv","板块20日回放.csv","新主线客观验证汇总.csv","新主线客观验证明细.csv","实际计算函数.txt","新主线计算权重.csv","新主线参数.csv","退潮风险权重.csv","新主线决策明细.csv","历史回放错误.txt"):
         (output_dir/filename).unlink(missing_ok=True)
     scan_result = subprocess.run(command, cwd=repo_root, text=True, capture_output=True,env=env)
     (output_dir/"运行日志.txt").write_text(scan_result.stdout+"\n--- stderr ---\n"+scan_result.stderr,encoding="utf-8")
@@ -154,6 +154,9 @@ def main() -> None:
         d=pd.read_csv(path,dtype={"code":"string"})
         display(Markdown("## 新主线逐项决策明细（前30；完整表见CSV）"))
         display(d.head(30))
+    if (output_dir/"历史回放错误.txt").exists():
+        display(Markdown("**历史回放失败：本次只能查看当日评分，不能评价预测效果。**"))
+        print((output_dir/"历史回放错误.txt").read_text(encoding="utf-8"))
     path=output_dir/"板块20日回放.csv"
     if path.exists():
         display(Markdown("## 最近20个完整交易日板块回放（当前目录重建，非实盘记录）"))
@@ -257,7 +260,7 @@ def main() -> None:
     display(Markdown("## 数据完整性汇总"))
     display(summary)
     display(Markdown(
-        "`flow_*_match_pct` 是真实主力资金直接命中率；"
+        "`flow_*_match_pct` 是核心评分采用的直接资金数据命中率（V3未核实日期故不采用）；"
         "`flow_*_available_pct` 包含明确标注的 CMF 量价代理可用率。"
     ))
     display(Markdown("## 失败原因分布"))

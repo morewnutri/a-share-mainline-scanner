@@ -44,6 +44,130 @@ def replay_daily_histories(boards: pd.DataFrame, histories: dict[tuple[str, str]
     return paths
 
 
+def replay_rotation_daily(boards, histories, market, output_dir, count=50, top_k=5):
+    """Stateless close-only research replay on current-vintage board histories.
+    No future prices enter ranking. Labels are independent future returns, not
+    this model's future lifecycle. The current universe still has survival bias.
+    """
+    import exchange_calendars as xcals
+    from .analysis import build_metric_table, score_boards
+    from .market_metrics import enrich_market_history
+    from .quant_scores import add_quant_radar, add_switch_signals
+    from .trading_calendar import is_market_session
+    cal=xcals.get_calendar("XSHG")
+    history={}
+    for key,h in histories.items():
+        z=h.copy()
+        z["date"]=pd.to_datetime(z["date"],errors="coerce").dt.normalize()
+        z=z.dropna(subset=["date"]).sort_values("date")
+        if z["date"].duplicated().any():
+            continue
+        history[key]=z
+    if not history:
+        raise ValueError("无可回放历史")
+    last=max(h["date"].max() for h in history.values() if not h.empty)
+    days=pd.DatetimeIndex(cal.sessions_in_range(last-pd.Timedelta(days=count*3+90),last)).tz_localize(None).normalize()
+    days=days[-count:]
+    safe=boards[["kind","code","name"]].copy()
+    if "目录来源" in boards:
+        safe["目录来源"]=boards["目录来源"]
+    panels={}
+    leaders=[]
+    for day in days:
+        required=pd.DatetimeIndex(cal.sessions_in_range(day-pd.Timedelta(days=65),day)).tz_localize(None).normalize()[-25:]
+        sliced={}
+        for key,h in history.items():
+            z=h.loc[h["date"]<=day]
+            if len(z)>=25 and set(required).issubset(set(z["date"])):
+                sliced[key]=z
+        if not sliced:
+            continue
+        m=build_metric_table(safe,sliced,pd.DataFrame())
+        if m.empty:
+            continue
+        known=market.loc[market["date"]<=day] if not market.empty else market
+        m=enrich_market_history(m,sliced,known)
+        f=add_switch_signals(add_quant_radar(score_boards(m)))
+        panels[day]=f
+        for (kind,source),g in f.groupby(["kind","history_source"]):
+            for label,subset,score in [
+                ("当前主线",g[g["lifecycle"].eq("Mainline")],"mainline_score"),
+                ("新主线候选",g[g["lifecycle"].isin(["Seed","Ignition"])],"ignition_score"),
+                ("切换候选",g[g["switch_score"].notna()],"switch_score")]:
+                for row in subset.nlargest(top_k,score).to_dict("records"):
+                    leaders.append({"日期":day,"榜单":label,"类别":kind,"来源":source,
+                                    "板块代码":row["code"],"板块":row["name"],"状态":row["lifecycle"],
+                                    "得分":row[score],"旧火种分":row.get("legacy_ignition_score"),
+                                    "5日收益%":row.get("ret_5d"),"覆盖率":row.get("ignition_coverage"),
+                                    "未通过条件":row.get("ignition_blockers")})
+    details=[]
+    for i,day in enumerate(days):
+        if day not in panels:
+            continue
+        f=panels[day]
+        for (kind,source),group in f.groupby(["kind","history_source"]):
+            # All methods start from the same non-mainline research universe.
+            g=group.loc[~group["lifecycle"].eq("Mainline") & ~group["history_source"].str.contains("合成")].copy()
+            if len(g)<3:
+                continue
+            for horizon in (5,10):
+                if i+horizon>=len(days):
+                    continue
+                future_days=days[i+1:i+1+horizon]
+                paths={}
+                for row in g.itertuples():
+                    key=(str(row.kind),str(row.code))
+                    h=history.get(key)
+                    if h is None:
+                        continue
+                    z=h.set_index("date")["close"].reindex([day,*future_days])
+                    if z.isna().any() or (z<=0).any():
+                        continue
+                    paths[row.code]=z
+                if len(paths)<3:
+                    continue
+                price=pd.DataFrame(paths)
+                ret=price.iloc[-1]/price.iloc[0]-1
+                daily=price.pct_change(fill_method=None).iloc[1:]
+                relative_days=daily.gt(daily.median(axis=1),axis=0).sum()
+                hit=(ret>0)&(ret.rank(pct=True)>=.8)&(relative_days>=int(np.ceil(horizon*.6)))
+                dd=(price/price.cummax()-1).min()
+                eligible=g[g["code"].isin(ret.index)]
+                methods=[("新模型",eligible[eligible["lifecycle"].isin(["Seed","Ignition"])],"ignition_score"),
+                         ("旧火种分(日线可用部分)",eligible,"legacy_ignition_score"),
+                         ("5日动量",eligible,"ret_5d"),
+                         ("相对强度加速度",eligible,"rs_accel_3d")]
+                for method,candidates,col in methods:
+                    picks=candidates.dropna(subset=[col]).nlargest(top_k,col)
+                    details.append({"signal_date":day,"kind":kind,"source":source,"horizon":horizon,"method":method,
+                        "eligible_count":len(eligible),"selected_count":len(picks),"hit_count":int(hit.reindex(picks["code"]).sum()),
+                        "random_expected_hit_rate":float(hit.mean()),
+                        "mean_return_pct":float(ret.reindex(picks["code"]).mean()*100) if len(picks) else np.nan,
+                        "mean_excess_pct":float((ret.reindex(picks["code"])-ret.median()).mean()*100) if len(picks) else np.nan,
+                        "mean_max_drawdown_pct":float(dd.reindex(picks["code"]).mean()*100) if len(picks) else np.nan})
+    output_dir.mkdir(parents=True,exist_ok=True)
+    detail=pd.DataFrame(details)
+    summary=[]
+    if not detail.empty:
+        for (method,horizon),g in detail.groupby(["method","horizon"]):
+            n=int(g["selected_count"].sum())
+            summary.append({"模型":method,"未来交易日":horizon,"评估组数":len(g),"有候选组数":int(g["selected_count"].gt(0).sum()),
+                "候选次数":n,"命中数":int(g["hit_count"].sum()),"命中率":g["hit_count"].sum()/n if n else np.nan,
+                "随机基准命中率":float(np.average(g["random_expected_hit_rate"],weights=g["selected_count"])) if n else np.nan,
+                "平均超额收益%":float(np.average(g.loc[g["selected_count"]>0,"mean_excess_pct"],weights=g.loc[g["selected_count"]>0,"selected_count"])) if n else np.nan,
+                "平均最大回撤%":float(np.average(g.loc[g["selected_count"]>0,"mean_max_drawdown_pct"],weights=g.loc[g["selected_count"]>0,"selected_count"])) if n else np.nan})
+    latest=pd.DataFrame(leaders)
+    if not latest.empty:
+        latest=latest[latest["日期"].isin(days[-20:])]
+    paths={"rotation_replay":output_dir/"板块20日回放.csv",
+           "rotation_validation_detail":output_dir/"新主线客观验证明细.csv",
+           "rotation_validation_summary":output_dir/"新主线客观验证汇总.csv"}
+    latest.to_csv(paths["rotation_replay"],index=False,encoding="utf-8-sig")
+    detail.to_csv(paths["rotation_validation_detail"],index=False,encoding="utf-8-sig")
+    pd.DataFrame(summary).to_csv(paths["rotation_validation_summary"],index=False,encoding="utf-8-sig")
+    return paths
+
+
 def evaluate_future_dominance(snapshot_dir: Path, horizon: int = 20, top_k: int = 10) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Forward-only dominance label; requires a full future window of saved daily snapshots."""
     store = SnapshotStore(snapshot_dir)
@@ -143,7 +267,7 @@ def evaluate_snapshots(
     for index, current in enumerate(frames):
         if "ignition_score" not in current:
             continue
-        candidates = current[current["ignition_score"] >= ignition_threshold].nlargest(top_k, "ignition_score")
+        candidates = current[(current["ignition_score"] >= ignition_threshold) & ~current.get("lifecycle",pd.Series("",index=current.index)).eq("Mainline")].nlargest(top_k, "ignition_score")
         future = frames[index + 1:index + 1 + horizon]
         for signal in candidates.to_dict("records"):
             key = (str(signal["kind"]), str(signal["code"]))
@@ -155,7 +279,12 @@ def evaluate_snapshots(
             hits = [(offset, row) for offset, row in future_rows
                     if str(row.get("lifecycle", "")) == "Mainline"
                     and pd.to_numeric(row.get("mainline_score"), errors="coerce") >= mainline_threshold]
-            complete = len(future) == horizon and len(future_rows) == horizon
+            import exchange_calendars as xcals
+            cal=xcals.get_calendar("XSHG")
+            signal_day=pd.Timestamp(current["snapshot_date"].iloc[0]).normalize()
+            expected=pd.DatetimeIndex(cal.sessions_in_range(signal_day,signal_day+pd.Timedelta(days=horizon*4+10))).tz_localize(None).normalize()[1:horizon+1]
+            actual=[pd.Timestamp(fr["snapshot_date"].iloc[0]).normalize() for fr in future]
+            complete = len(future) == horizon and len(future_rows) == horizon and list(expected)==actual
             forward_rs = []
             for offset, row in future_rows[:10]:
                 ret = pd.to_numeric(row.get("ret_1d"), errors="coerce")
@@ -173,9 +302,9 @@ def evaluate_snapshots(
                 "became_mainline": bool(hits) if complete else np.nan,
                 "lead_time_sessions": hits[0][0] if hits and complete else np.nan,
                 "false_start": not bool(hits) if complete else np.nan,
-                "forward_rs_3d": float(np.nansum(forward_rs[:3])) if forward_rs else np.nan,
-                "forward_rs_5d": float(np.nansum(forward_rs[:5])) if forward_rs else np.nan,
-                "forward_rs_10d": float(np.nansum(forward_rs[:10])) if forward_rs else np.nan,
+                "forward_rs_3d": float(np.nansum(forward_rs[:3])) if complete and len(forward_rs)>=3 else np.nan,
+                "forward_rs_5d": float(np.nansum(forward_rs[:5])) if complete and len(forward_rs)>=5 else np.nan,
+                "forward_rs_10d": float(np.nansum(forward_rs[:10])) if complete and len(forward_rs)>=10 else np.nan,
             })
     detail = pd.DataFrame(rows)
     if detail.empty:

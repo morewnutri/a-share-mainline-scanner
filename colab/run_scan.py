@@ -114,7 +114,7 @@ def main() -> None:
     else:
         print("全A市场日线文件缺失：自动尝试独立沪深300基准；全A真实成交占比仍缺失。")
     env["A_SHARE_CHINESE_FONT_PATH"]=str(chinese_font)
-    for filename in ("板块完整评分.csv","板块20日回放.csv","新主线客观验证汇总.csv","新主线客观验证明细.csv","实际计算函数.txt","新主线计算权重.csv","新主线参数.csv","退潮风险权重.csv","新主线决策明细.csv","历史回放错误.txt"):
+    for filename in ("板块完整评分.csv","板块20日回放.csv","新主线客观验证汇总.csv","新主线客观验证明细.csv","实际计算函数.txt","新主线计算权重.csv","新主线参数.csv","退潮风险权重.csv","新主线决策明细.csv","历史回放错误.txt","研究候选池.csv","主题重叠分组.csv","主题重叠证据.csv"):
         (output_dir/filename).unlink(missing_ok=True)
     scan_result = subprocess.run(command, cwd=repo_root, text=True, capture_output=True,env=env)
     (output_dir/"运行日志.txt").write_text(scan_result.stdout+"\n--- stderr ---\n"+scan_result.stderr,encoding="utf-8")
@@ -149,6 +149,16 @@ def main() -> None:
             display(Markdown("## "+title))
             try: display(pd.read_csv(file))
             except pd.errors.EmptyDataError: print("无完整可评估样本")
+    pool_file=output_dir/"研究候选池.csv"
+    if pool_file.exists():
+        pools=pd.read_csv(pool_file,dtype={"code":"string"})
+        for label,score in [("当前主线","mainline_score"),("新主线形成","ignition_score"),("潜伏观察","ignition_score"),("风险观察","exhaustion_score")]:
+            display(Markdown("## "+label+"（研究候选，不授权开仓）"))
+            display(pools[pools["research_pool"].eq(label)].sort_values(score,ascending=False).head(20))
+    cluster_file=output_dir/"主题重叠分组.csv"
+    if cluster_file.exists():
+        display(Markdown("## 主题重叠诊断（仅当日成分缓存，非历史成分）"))
+        display(pd.read_csv(cluster_file,dtype={"code":"string"}).head(40))
     path=output_dir/"新主线决策明细.csv"
     if path.exists():
         d=pd.read_csv(path,dtype={"code":"string"})

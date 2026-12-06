@@ -157,15 +157,19 @@ def run(args: argparse.Namespace) -> dict[str, Path]:
         paths.update(replay_daily_histories(boards, fetched.histories, market,
                                            args.output_dir / "historical_replay"))
     if args.rotation_replay:
-        paths.update(replay_rotation_daily(boards,fetched.histories,market,args.output_dir,count=max(30,args.rotation_replay_days)))
+        try:
+            paths.update(replay_rotation_daily(boards,fetched.histories,market,args.output_dir,count=max(30,args.rotation_replay_days)))
+        except Exception as exc:
+            logging.exception("历史回放失败；当日扫描仍保留，不能声称通过历史验证")
+            (args.output_dir/"历史回放错误.txt").write_text(str(exc),encoding="utf-8")
     rules=pd.DataFrame([{"因子":k,"权重":v,"方向":"同源横截面高值更优"} for k,v in DAILY_IGNITION_WEIGHTS.items()])
     rules.to_csv(args.output_dir/"新主线计算权重.csv",index=False,encoding="utf-8-sig")
     pd.DataFrame([{"参数":k,"值":v} for k,v in IGNITION_THRESHOLDS.items()]).to_csv(args.output_dir/"新主线参数.csv",index=False,encoding="utf-8-sig")
     pd.DataFrame([{"因子":k,"权重":v} for k,v in EXHAUSTION_WEIGHTS.items()]).to_csv(args.output_dir/"退潮风险权重.csv",index=False,encoding="utf-8-sig")
-    from .analysis import _weighted_score, _grouped_score, _rank01
+    from .analysis import _weighted_score, _grouped_score, _rank01, _return, _log_slope
     from .quant_scores import _combine
-    functions=(calculate_board_metrics,_rank01,_weighted_score,_grouped_score,daily_ignition,score_boards,enrich_market_history,_combine,add_quant_radar,add_switch_signals,replay_rotation_daily)
-    (args.output_dir/"实际计算函数.txt").write_text("\\n\\n".join(inspect.getsource(fn) for fn in functions),encoding="utf-8")
+    functions=(_return,_log_slope,calculate_board_metrics,_rank01,_weighted_score,_grouped_score,daily_ignition,score_boards,enrich_market_history,_combine,add_quant_radar,add_switch_signals,replay_rotation_daily)
+    (args.output_dir/"实际计算函数.txt").write_text("\n\n".join(inspect.getsource(fn) for fn in functions),encoding="utf-8")
     audit_cols=[c for c in scored if c in ("kind","code","name","lifecycle","ignition_score","legacy_ignition_score","ignition_coverage","ignition_seed_gate","ignition_gate","ignition_absolute_gate","ignition_activity_gate","ignition_blockers","mainline_score","mainline_blockers","exhaustion_score","ret_5d","rs_5d","rs_accel_3d","historical_rank_change_3d","amount_ratio_1_prior20","amount_ratio_5_prior20","breakout_prior20_pct","drawdown_10d","price_efficiency_5d","switch_from","switch_reason","benchmark_source","scan_mode") or (c.startswith("ignition_") and c.endswith("_contribution"))]
     scored[audit_cols].sort_values("ignition_score",ascending=False).to_csv(args.output_dir/"新主线决策明细.csv",index=False,encoding="utf-8-sig")
     print("\n=== 数据完整性 ===")

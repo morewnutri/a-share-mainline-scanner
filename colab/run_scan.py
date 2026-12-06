@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import subprocess
+import hashlib
 import sys
 import os
 import zipfile
@@ -10,7 +11,12 @@ from pathlib import Path
 # ===== 可修改配置 =====
 BOARD_TYPES = ["industry", "concept"]
 WORKERS = 2
-LOOKBACK_CALENDAR_DAYS = 120
+LOOKBACK_CALENDAR_DAYS = 150
+ROTATION_REPLAY = True
+ROTATION_REPLAY_DAYS = 40
+RUN_TESTS = True
+PRINT_CALCULATION_SOURCE = True
+MARKET_REGIME_FILE = Path("/content/a_share_risk_v22/output/market_regime.json")
 REFRESH = False
 SCAN_ALL_SOURCE_BOARDS = True
 BAOSTOCK_MODE = "off"  # industry 较慢；all 还会合成概念，首次运行可能很慢
@@ -25,12 +31,29 @@ SNAPSHOT_ARCHIVE_OUT = Path('/content/a-share-mainline-snapshots.zip')
 
 def main() -> None:
     try:
-        from IPython.display import Image, Markdown, display
+        from IPython.display import Image, Markdown, Code, display
     except ImportError as exc:
         raise RuntimeError("此脚本用于 Google Colab；本地请直接运行 mainline-scanner") from exc
 
     repo_root = Path(__file__).resolve().parents[1]
-    subprocess.run([sys.executable, "-m", "pip", "install", "-q", "-e", str(repo_root)], check=True)
+    # Keep dependencies isolated from the Colab notebook kernel and market engine.
+    venv=Path("/content/a-share-mainline-v3-env")
+    py=venv/"bin/python"
+    if not py.exists():
+        subprocess.run([sys.executable,"-m","venv","--without-pip",str(venv)],check=True)
+    env=os.environ.copy()
+    for key in ("PYTHONPATH","PYTHONHOME"):
+        env.pop(key,None)
+    env["PYTHONNOUSERSITE"]="1"
+    env["PYTHONIOENCODING"]="utf-8"
+    digest=hashlib.sha256((repo_root/"pyproject.toml").read_bytes()+str(repo_root).encode()).hexdigest()
+    marker=venv/".dependencies_hash"
+    if not marker.exists() or marker.read_text()!=digest:
+        subprocess.run([sys.executable,"-m","pip","--python",str(py),"install","-q","-e",str(repo_root)+"[dev]"],check=True,env=env)
+        subprocess.run([sys.executable,"-m","pip","--python",str(py),"check"],check=True,env=env)
+        marker.write_text(digest)
+    if RUN_TESTS:
+        subprocess.run([str(py),"-m","pytest","-q","tests/test_analysis.py","tests/test_research.py","tests/test_snapshot_store.py","tests/test_quant_v2_regressions.py","tests/test_rotation_v3.py"],cwd=repo_root,check=True,env=env)
 
     # Matplotlib 可能命中一个“声明支持中文但字形不完整”的字体；按文件绝对路径注册。
     font_candidates = [
@@ -63,10 +86,10 @@ def main() -> None:
                 if member.filename.endswith('.csv.gz') and Path(member.filename).name == member.filename:
                     (snapshot_dir / member.filename).write_bytes(archive.read(member))
     else:
-        print('未导入历史快照：跨交易日切换信号可能缺失。Colab /content 在会话结束后不持久保存。')
+        print("未导入快照：核心火种与切换候选仍可由日线计算。快照只作可选诊断。")
 
     command = [
-        sys.executable, "-m", "mainline_scanner.cli",
+        str(py), "-m", "mainline_scanner.cli",
         "--board-types", *BOARD_TYPES,
         "--workers", str(WORKERS),
         "--lookback-calendar-days", str(LOOKBACK_CALENDAR_DAYS),
@@ -82,13 +105,19 @@ def main() -> None:
     ]
     if REFRESH:
         command.append("--refresh")
+    if ROTATION_REPLAY:
+        command.extend(["--rotation-replay","--rotation-replay-days",str(ROTATION_REPLAY_DAYS)])
     if SCAN_ALL_SOURCE_BOARDS:
         command.extend(["--exclude-regex", ""])
     if MARKET_HISTORY_FILE.is_file():
         command.extend(["--market-history", str(MARKET_HISTORY_FILE)])
     else:
-        print("全A市场日线文件缺失：真实成交占比和指数相对强度将为空，使用已标注的量价代理。")
-    scan_result = subprocess.run(command, cwd=repo_root, text=True, capture_output=True)
+        print("全A市场日线文件缺失：自动尝试独立沪深300基准；全A真实成交占比仍缺失。")
+    env["A_SHARE_CHINESE_FONT_PATH"]=str(chinese_font)
+    for filename in ("板块完整评分.csv","板块20日回放.csv","新主线客观验证汇总.csv","新主线客观验证明细.csv","实际计算函数.txt","新主线计算权重.csv","新主线参数.csv","退潮风险权重.csv","新主线决策明细.csv"):
+        (output_dir/filename).unlink(missing_ok=True)
+    scan_result = subprocess.run(command, cwd=repo_root, text=True, capture_output=True,env=env)
+    (output_dir/"运行日志.txt").write_text(scan_result.stdout+"\n--- stderr ---\n"+scan_result.stderr,encoding="utf-8")
     if scan_result.returncode:
         if scan_result.stdout:
             print(scan_result.stdout[-8000:])
@@ -101,11 +130,35 @@ def main() -> None:
     with zipfile.ZipFile(SNAPSHOT_ARCHIVE_OUT, 'w', compression=zipfile.ZIP_DEFLATED) as archive:
         for path in snapshot_dir.glob('*.csv.gz'):
             archive.write(path, path.name)
-    print(f'历史快照 ZIP 已导出：{SNAPSHOT_ARCHIVE_OUT}。请下载保存，下次运行时设置 SNAPSHOT_ARCHIVE_IN。')
+    print(f"可选快照ZIP：{SNAPSHOT_ARCHIVE_OUT}；无需保存或导入即可运行核心模型。")
 
     import pandas as pd
 
-    scored = pd.read_csv(output_dir / "板块完整评分.csv")
+    scored = pd.read_csv(output_dir / "板块完整评分.csv",dtype={"code":"string"})
+    display(Markdown("## V3 数据口径与市场风险约束"))
+    display(scored[[c for c in ("as_of","scan_mode","benchmark_source","snapshot_alignment") if c in scored]].drop_duplicates())
+    if MARKET_REGIME_FILE.is_file():
+        import json
+        m=json.loads(MARKET_REGIME_FILE.read_text(encoding="utf-8"))
+        display(pd.DataFrame([{"市场报告状态":m.get("market_regime"),"市场研究上限%":m.get("market_position_cap_pct"),"市场数据日期":m.get("expected_completed_session"),"正式开仓授权":False,"用途":"仅供对照；不自动授权、不覆盖风险约束，需独立核验时效"}]))
+    else:
+        print("未找到市场环境报告；板块识别可运行，但不推导账户仓位或开仓授权。")
+    for filename,title in [("新主线计算权重.csv","新主线计算权重"),("新主线参数.csv","新主线判定门槛"),("退潮风险权重.csv","退潮风险权重"),("新主线客观验证汇总.csv","新旧模型与客观收益基准对照")]:
+        file=output_dir/filename
+        if file.exists():
+            display(Markdown("## "+title))
+            try: display(pd.read_csv(file))
+            except pd.errors.EmptyDataError: print("无完整可评估样本")
+    path=output_dir/"新主线决策明细.csv"
+    if path.exists():
+        d=pd.read_csv(path,dtype={"code":"string"})
+        display(Markdown("## 新主线逐项决策明细（前30；完整表见CSV）"))
+        display(d.head(30))
+    path=output_dir/"板块20日回放.csv"
+    if path.exists():
+        display(Markdown("## 最近20个完整交易日板块回放（当前目录重建，非实盘记录）"))
+        try: display(pd.read_csv(path,dtype={"板块代码":"string"}))
+        except pd.errors.EmptyDataError: print("无符合条件的历史候选")
     display_scored = scored.copy()
     display_scored["_display_group"] = display_scored["name"].astype(str).str.replace(
         r"[ⅠⅡⅢⅣⅤⅰⅱⅲⅳⅴ]+$", "", regex=True,
@@ -119,7 +172,7 @@ def main() -> None:
             return
         table = pd.read_csv(path)
         if rank_col not in table or table[rank_col].notna().sum() == 0:
-            reason = "需要不同交易日且模型版本一致的快照" if rank_col == "switch_score" else "当前缺少可计算的观测数据"
+            reason = "未发现合格的旧强转弱、新强形成组合" if rank_col == "switch_score" else "当前无符合条件的观测数据"
             display(Markdown(f"本次无有效排名：{reason}。完整板块仍保留在 `{filename}`。"))
             return
         table["_display_group"] = table["name"].astype(str).str.replace(
@@ -130,7 +183,7 @@ def main() -> None:
 
     show_quant_rank("量化火种 Top 30", "量化火种.csv", "ignition_score", [
         "kind", "code", "name", "ignition_score", "ignition_coverage",
-        "historical_rank_change_3d", "mainline_blockers", "人工核查提醒",
+        "historical_rank_change_3d", "rs_accel_3d", "legacy_ignition_score", "ignition_blockers", "mainline_blockers", "人工核查提醒",
     ])
     show_quant_rank("市场确认主线 Top 30", "市场确认主线.csv", "market_confirmation_rank_score", [
         "kind", "code", "name", "quant_phase", "market_confirmation_rank_score",
@@ -235,6 +288,9 @@ def main() -> None:
     print(f"\n结果已在上方直接显示；临时报告目录：{output_dir}（Colab 会话结束后清除，不自动下载）")
     print(f"横盘火种明细：{output_dir / '横盘火种.csv'}")
     print(f"估值连接文件：{output_dir / '板块完整评分.csv'}")
+    if PRINT_CALCULATION_SOURCE:
+        display(Markdown("## 当前版本实际计算函数源码（默认显示）"))
+        display(Code((output_dir/"实际计算函数.txt").read_text(encoding="utf-8"),language="python"))
 
 
 if __name__ == "__main__":

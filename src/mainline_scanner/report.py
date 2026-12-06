@@ -74,7 +74,7 @@ def make_dashboard(scored: pd.DataFrame, out_path: Path) -> None:
 
     cand = scored[scored.get("lifecycle", pd.Series(index=scored.index, dtype=str)).isin(["Seed", "Ignition"])].nlargest(18, "ignition_score").sort_values("ignition_score")
     if cand.empty:
-        cand = scored.nlargest(18, "ignition_score").sort_values("ignition_score")
+        cand = scored.iloc[0:0]
     axes[1, 0].barh(cand["name"], cand["ignition_score"], color="#8e44ad")
     axes[1, 0].axvline(60, color="#777", ls="--", lw=1); axes[1, 0].axvline(72, color="#222", ls="--", lw=1)
     axes[1, 0].set(title="量化火种评分（须结合正式状态）", xlabel="0–100")
@@ -197,7 +197,7 @@ def write_outputs(
         )
         surge[["kind", "code", "name", "as_of", "limit_up_previous_date",
                "limit_up_today", "limit_up_previous", "limit_up_increase",
-               "limit_up_ratio", "limit_up_status", "limit_up_membership_date"]].to_csv(
+               "limit_up_ratio", "limit_up_density_today", "limit_up_density_previous", "limit_up_density_change_pp", "limit_up_member_count", "limit_up_status", "limit_up_membership_date"]].to_csv(
             surge_csv, index=False, encoding="utf-8-sig",
         )
     sideways = scored[scored.get("sideways_seed_status", pd.Series("", index=scored.index)).isin(["横盘火种", "横盘观察"])].sort_values("sideways_seed_score", ascending=False)
@@ -295,7 +295,7 @@ def write_outputs(
 
 ## 火种/点火板块
 
-{_fmt_table(candidate if not candidate.empty else scored.sort_values('ignition_score', ascending=False), 20)}
+{_fmt_table(candidate, 20) if not candidate.empty else '暂无符合条件的新主线候选，不使用普通高分板块回填。'}
 
 ## 横盘火种（低位箱体）
 
@@ -312,10 +312,10 @@ def write_outputs(
 ## 判定逻辑
 
 - **主线分**：只使用可计算的量价、相对强度、广度与持续性；缺失因子保持缺失，按有效权重计算原始分并按覆盖率向 50 分收缩。覆盖率不足不能确认主线。
-- **火种分**：优先使用排名跃迁、广度增量、板块成交额份额增量、同口径资金强度变化；快照历史不足时才更多依赖当日加速度与量能异常。过去 5/10 日已经大涨会扣分。
+- **火种分**：日线重建相对强度变化、独立成交基线、价格修复、抗跌、持续性和效率；快照非必要输入。已大涨板块受拥挤惩罚。
 - **横盘火种分**：独立筛选 20 日窄箱体、20 日低斜率、5/20 日波动收缩、接近箱底且位于 60 日区间低位的行业或概念；至少需要 40 个交易日，绝对门槛未通过不会仅凭横截面排名入选。
 - **确认分**（兼容字段 `candidate_score`）：保留原有短斜率、加速度、相对强弱和量价扩张逻辑，用于确认扩散，而不再冒充真正的早期发现分。
-- 生命周期为 `Dormant → Seed → Ignition → Diffusion → Mainline → Crowded/Decay`；首次运行缺少排名和广度轨迹，连续保存快照后火种分才具备完整信息。
+- 生命周期为 `Dormant → Seed → Ignition → Diffusion → Mainline → Crowded/Decay`；状态为当前规则标签，非强制顺序；历史回放可重建日线状态。
 - 东方财富主力资金与 CMF 代理分别做横截面标准化，CMF 信号按较低置信度收缩；资金加速度也只在同口径内计算。
 - **市场确认主线**只用趋势、相对强度、量能、广度和有效日数足够的持续性。
 - **退潮与切换**只用趋势转弱、相对强度下降、量能衰减及实际交易日之间的确认分和成交变化。

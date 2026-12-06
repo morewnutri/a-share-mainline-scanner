@@ -284,7 +284,7 @@ def write_outputs(
     report = f"""# A股量化主线扫描报告
 
 实际行情截止：{as_of}
-模型版本：quant-v2
+模型版本：quant-v3-research
 运行模式：{'当日收盘' if run_mode == 'close' else '休市/盘中复查，未生成新交易日收盘快照'}
 覆盖：{len(scored)} 个有效板块（行业 + 概念）；抓取失败/数据不足：{len(failures)} 个。
 {coverage_text}

@@ -46,12 +46,20 @@ def main() -> None:
         env.pop(key,None)
     env["PYTHONNOUSERSITE"]="1"
     env["PYTHONIOENCODING"]="utf-8"
+    # Colab exports its inline backend to children; the isolated venv renders PNGs, not notebook widgets.
+    env["MPLBACKEND"]="Agg"
     digest=hashlib.sha256((repo_root/"pyproject.toml").read_bytes()+str(repo_root).encode()).hexdigest()
     marker=venv/".dependencies_hash"
     if not marker.exists() or marker.read_text()!=digest:
         subprocess.run([sys.executable,"-m","pip","--python",str(py),"install","-q","-e",str(repo_root)+"[dev]"],check=True,env=env)
         subprocess.run([sys.executable,"-m","pip","--python",str(py),"check"],check=True,env=env)
         marker.write_text(digest)
+    # Verify the actual CLI import path and noninteractive backend before requesting any market data.
+    subprocess.run([str(py),"-c",
+        "import matplotlib; import matplotlib.pyplot as plt; import mainline_scanner.cli; "
+        "assert matplotlib.get_backend().lower() == 'agg'; "
+        "from io import BytesIO; fig=plt.figure(); fig.savefig(BytesIO(),format='png'); plt.close(fig); "
+        "print('CLI import and Agg PNG rendering: OK',flush=True)"],cwd=repo_root,check=True,env=env)
     if RUN_TESTS:
         subprocess.run([str(py),"-m","pytest","-q","tests/test_analysis.py","tests/test_research.py","tests/test_snapshot_store.py","tests/test_quant_v2_regressions.py","tests/test_rotation_v3.py"],cwd=repo_root,check=True,env=env)
 
@@ -124,6 +132,9 @@ def main() -> None:
         if scan_result.stderr:
             print(scan_result.stderr[-12000:], file=sys.stderr)
         raise RuntimeError(f"扫描器退出码 {scan_result.returncode}；上方是原始日志和异常。")
+    score_file = output_dir / "板块完整评分.csv"
+    if not score_file.is_file() or score_file.stat().st_size == 0:
+        raise RuntimeError("扫描器未生成本次有效评分文件；请检查运行日志.txt，不读取旧结果。")
     rules = scan_result.stdout.split("=== 主要筛选条件 ===", 1)
     if len(rules) == 2:
         print("=== 主要筛选条件 ===" + rules[1].split("===", 1)[0])
@@ -134,7 +145,7 @@ def main() -> None:
 
     import pandas as pd
 
-    scored = pd.read_csv(output_dir / "板块完整评分.csv",dtype={"code":"string"})
+    scored = pd.read_csv(score_file,dtype={"code":"string"})
     display(Markdown("## V3 数据口径与市场风险约束"))
     display(scored[[c for c in ("as_of","scan_mode","benchmark_source","snapshot_alignment") if c in scored]].drop_duplicates())
     if MARKET_REGIME_FILE.is_file():

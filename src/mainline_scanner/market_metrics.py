@@ -57,7 +57,7 @@ def enrich_market_history(
             continue
         h = h.copy().sort_values("date")
         h["date"] = pd.to_datetime(h["date"]).dt.normalize()
-        amount = pd.to_numeric(h.get("amount"), errors="coerce")
+        amount = pd.to_numeric(h.get("amount",pd.Series(np.nan,index=h.index)), errors="coerce")
         if amount.notna().sum() >= 10:
             prior = amount.iloc[-min(60, len(amount)):-1]
             std = prior.std(ddof=0)
@@ -67,6 +67,8 @@ def enrich_market_history(
         if m is None:
             continue
         aligned = h.set_index("date").join(m[["market_amount"] + (["benchmark_close"] if "benchmark_close" in m else [])], how="left")
+        if "amount" not in aligned:
+            aligned["amount"]=np.nan
         share = (pd.to_numeric(aligned["amount"], errors="coerce") / aligned["market_amount"]).replace([np.inf, -np.inf], np.nan)
         if share.notna().any():
             out.at[idx, "turnover_share"] = share.iloc[-1]
@@ -106,7 +108,7 @@ def enrich_market_history(
             continue
         common_as_of = pd.to_datetime(group["as_of"]).dt.normalize().mode().iloc[0]
         returns = pd.DataFrame(daily).loc[:common_as_of].tail(10)
-        ranks = returns.rank(axis=1, pct=True)
+        ranks = returns.rank(axis=1, pct=True).where(returns.notna().sum(axis=1)>=3,axis=0)
         for idx in group.index:
             valid = ranks[idx].dropna() if idx in ranks else pd.Series(dtype=float)
             out.at[idx, "top_rank_valid_days_10"] = len(valid)
@@ -121,9 +123,41 @@ def enrich_market_history(
         if len(closes) >= 3:
             five_day = pd.DataFrame(closes).loc[:common_as_of].pct_change(5, fill_method=None)
             if len(five_day) >= 9:
-                current_rank = five_day.iloc[-1].rank(pct=True)
-                prior_rank = five_day.iloc[-4].rank(pct=True)
+                pair=five_day.iloc[[-4,-1]].dropna(axis=1)
+                if pair.shape[1]<3:
+                    continue
+                current_rank = pair.iloc[-1].rank(pct=True)
+                prior_rank = pair.iloc[0].rank(pct=True)
                 for idx in group.index:
                     if pd.notna(current_rank.get(idx)) and pd.notna(prior_rank.get(idx)):
                         out.at[idx, "historical_rank_change_3d"] = current_rank[idx] - prior_rank[idx]
     return out
+
+def automatic_benchmark(start, end):
+    """Optional market baseline from BaoStock CSI300, never masquerades as all-A amount."""
+    import baostock as bs
+    login=bs.login()
+    if login.error_code!="0":
+        raise RuntimeError(login.error_msg)
+    try:
+        q=bs.query_history_k_data_plus("sh.000300","date,close",
+            start_date=pd.Timestamp(start).strftime("%Y-%m-%d"),
+            end_date=pd.Timestamp(end).strftime("%Y-%m-%d"),frequency="d",adjustflag="3")
+        if q.error_code!="0":
+            raise RuntimeError(q.error_msg)
+        rows=[]
+        while q.next():
+            rows.append(q.get_row_data())
+        if q.error_code!="0":
+            raise RuntimeError(q.error_msg)
+        out=pd.DataFrame(rows,columns=["date","benchmark_close"])
+        out["date"]=pd.to_datetime(out["date"],errors="coerce").dt.normalize()
+        out["benchmark_close"]=pd.to_numeric(out["benchmark_close"],errors="coerce")
+        out=out.dropna().sort_values("date")
+        if out.empty or out["date"].duplicated().any() or (out["benchmark_close"]<=0).any() or out["date"].iloc[-1]!=pd.Timestamp(end).normalize():
+            raise ValueError("benchmark missing expected session or invalid")
+        out["market_amount"]=np.nan
+        out["benchmark_source"]="BaoStock CSI300"
+        return out
+    finally:
+        bs.logout()

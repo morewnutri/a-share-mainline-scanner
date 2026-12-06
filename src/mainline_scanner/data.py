@@ -402,6 +402,7 @@ class EastmoneyAkshareProvider:
             raise ValueError(f"板块列表字段不符合预期: {list(raw.columns)}")
         out["code"] = out["code"].astype(str)
         out["kind"] = kind
+        out["目录来源"] = out.get("目录来源", pd.Series("东方财富",index=out.index)).fillna("东方财富")
         for col in ["snapshot_return", "snapshot_amount", "snapshot_turnover", "up_count", "down_count"]:
             out[col] = pd.to_numeric(out[col], errors="coerce") if col in out else float("nan")
         if {"up_count", "down_count"}.issubset(out.columns):

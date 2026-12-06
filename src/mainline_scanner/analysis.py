@@ -305,8 +305,9 @@ def daily_ignition(group):
     def col(name):
         return pd.to_numeric(x.get(name,pd.Series(np.nan,index=x.index)),errors="coerce")
     prior=col("ret_5d_prior_3d")
-    prior_rs=prior-prior.median()
-    x["rs_accel_3d"]=col("rs_5d")-prior_rs
+    current=col("ret_5d")
+    paired=prior.notna() & current.notna()
+    x["rs_accel_3d"]=((current-current[paired].median())-(prior-prior[paired].median())).where(paired) if paired.sum()>=3 else np.nan
     x["downside_resilience"]=col("drawdown_10d")
     x["contraction_signal"]=-col("volatility_ratio_5_20")
     # Flat/identical values are neutral; <3 valid peers is missing, not a top rank.
@@ -440,8 +441,9 @@ def score_boards(metrics: pd.DataFrame) -> pd.DataFrame:
                    & (breadth.isna() | (breadth >= .45)) & (x["mainline_coverage"] >= .65)
                    & ~synthetic & (x["comparison_peer_count"] >= 3))
         x["mainline_gate_passed"] = main_ok
+        x["mainline_confirmation_scope"] = np.where(breadth.notna(),"目录广度参考/非时间戳验证","指数级确认/广度未验证")
         x["mainline_blockers"] = ["；".join(reason for reason, failed in (
-            ("5日趋势未上行", row.slope_5d <= 0), ("10日绝对收益未转正", row.ret_10d <= 0),
+            ("5日趋势未上行或缺失", pd.isna(row.slope_5d) or row.slope_5d <= 0), ("10日绝对收益未转正或缺失", pd.isna(row.ret_10d) or row.ret_10d <= 0),
             ("上涨广度不足", pd.notna(row.breadth) and row.breadth < .45),
             ("评分覆盖率不足", row.mainline_coverage < .65),
             ("合成指数不可直接确认", "合成" in str(row.history_source)),

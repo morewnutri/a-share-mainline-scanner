@@ -67,8 +67,8 @@ def test_flow_acceleration_compares_only_same_source_and_daily_intensity():
         "flow_1d_pct": [6.0], "flow_5d_pct": [10.0], "flow_10d_pct": [12.0],
     })
     metrics = build_metric_table(boards, histories, flows).set_index("name")
-    assert metrics.loc["真实", "flow_acceleration"] == 4.0
-    assert metrics.loc["真实", "flow_acceleration_source"].startswith("东方财富同口径")
+    assert pd.isna(metrics.loc["真实", "flow_acceleration"])
+    assert metrics.loc["真实", "flow_acceleration_source"] == "东方财富多日净占比口径未核实"
     assert metrics.loc["代理", "flow_acceleration_source"] == "CMF同口径变化"
 
 
@@ -92,3 +92,46 @@ def test_sideways_seed_finds_low_tight_box_but_not_uptrend():
     assert scored.loc["低位箱体", "sideways_seed_status"] in {"横盘火种", "横盘观察"}
     assert scored.loc["低位箱体", "sideways_seed_score"] > scored.loc["上涨趋势", "sideways_seed_score"]
     assert scored.loc["上涨趋势", "sideways_seed_status"] == "非横盘"
+
+
+def test_true_drawdown_after_full_recovery():
+    h=make_history(n=30)
+    h.loc[h.index[-10:],"close"]=[100,110,120,95,80,90,105,115,118,120]
+    assert np.isclose(calculate_board_metrics(h)["drawdown_10d"],-100/3)
+
+
+def test_daily_ignition_can_reach_threshold_without_snapshots():
+    from mainline_scanner.analysis import daily_ignition, DAILY_IGNITION_WEIGHTS
+    n=10
+    ramp=np.arange(1,n+1,dtype=float)
+    x=pd.DataFrame({k:ramp for k in DAILY_IGNITION_WEIGHTS})
+    x["history_source"]="原始板块日线"
+    x["history_days"]=60
+    x["ret_5d"]=ramp/2
+    x["ret_10d"]=ramp/2
+    x["ret_5d_prior_3d"]=0.
+    x["rs_5d"]=ramp-ramp.mean()
+    x["slope_3d"]=ramp/10
+    x["slope_5d"]=ramp/10
+    x["drawdown_10d"]=-11+ramp
+    x["volatility_ratio_5_20"]=2-ramp/10
+    out=daily_ignition(x)
+    assert np.isclose(sum(DAILY_IGNITION_WEIGHTS.values()),1)
+    assert out.iloc[-1]["ignition_coverage"]>=.99
+    assert out.iloc[-1]["ignition_score"]>=72
+    assert bool(out.iloc[-1]["ignition_gate"])
+    # The same high-relative-rank board is not an ignition if absolute return is negative.
+    x["ret_5d"]=-1.
+    assert not daily_ignition(x)["ignition_gate"].any()
+    x["ret_5d"]=ramp/2
+    x["amount_ratio_1_prior20"]=np.nan
+    x["amount_ratio_5_prior20"]=np.nan
+    assert not daily_ignition(x)["ignition_gate"].any()
+
+
+def test_prior_activity_baseline_does_not_include_surge():
+    h=make_history(n=45)
+    h["amount"]=100.
+    h.loc[h.index[-5:],"amount"]=200.
+    m=calculate_board_metrics(h)
+    assert m["amount_ratio_5_prior20"]==2.

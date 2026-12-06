@@ -48,6 +48,16 @@ def calculate_board_metrics(history: pd.DataFrame) -> dict[str, float | str | pd
     turnover = h.get("turnover", pd.Series(index=h.index, dtype=float))
     amount20 = amount.tail(20).mean()
     turnover20 = turnover.tail(20).mean()
+    def activity_ratio(window):
+        recent = pd.to_numeric(amount.iloc[-window:], errors="coerce")
+        prior = pd.to_numeric(amount.iloc[-window-20:-window], errors="coerce")
+        if len(prior)!=20 or prior.isna().any() or recent.isna().any() or prior.mean()<=0:
+            return np.nan
+        return float(recent.mean()/prior.mean())
+    prior_high20 = close.iloc[-21:-1].max() if len(close)>=21 else np.nan
+    prior_ret5 = _return(close.iloc[:-3],5)
+    signed_path = daily.tail(5).abs().sum()
+    efficiency = daily.tail(5).sum()/signed_path if signed_path>0 else 0.0
     high_series = pd.to_numeric(h.get("high", close), errors="coerce").fillna(close)
     low_series = pd.to_numeric(h.get("low", close), errors="coerce").fillna(close)
     box_high20 = float(high_series.tail(20).max())
@@ -82,7 +92,11 @@ def calculate_board_metrics(history: pd.DataFrame) -> dict[str, float | str | pd
         "level_lookback_days": level_window,
         "amount_ratio_5_20": float(amount.tail(5).mean() / amount20) if amount20 and np.isfinite(amount20) else np.nan,
         "turnover_ratio_5_20": float(turnover.tail(5).mean() / turnover20) if turnover20 and np.isfinite(turnover20) else np.nan,
-        "drawdown_10d": float((close.iloc[-1] / close.tail(10).cummax() - 1).min() * 100),
+        "drawdown_10d": float((close.tail(10) / close.tail(10).cummax() - 1).min() * 100),
+        "ret_5d_prior_3d": prior_ret5,
+        "price_efficiency_5d": float(efficiency),
+        "amount_ratio_1_prior20": activity_ratio(1), "amount_ratio_5_prior20": activity_ratio(5),
+        "breakout_prior20_pct": float((close.iloc[-1]/prior_high20-1)*100) if pd.notna(prior_high20) and prior_high20>0 else np.nan,
         "history_days": len(h),
         "history_source": str(h["data_source"].iloc[-1]) if "data_source" in h else "原始板块日线",
     }
@@ -93,6 +107,7 @@ def calculate_board_metrics(history: pd.DataFrame) -> dict[str, float | str | pd
         amount_numeric = pd.to_numeric(h["amount"], errors="coerce")
         spread = (high - low).replace(0, np.nan)
         multiplier = ((2 * close - high - low) / spread).clip(-1, 1).fillna(0)
+        result["mean_clv_3d"] = float(((multiplier+1)/2).tail(3).mean()) if spread.tail(3).notna().all() else np.nan
         for window in (1, 5, 10):
             denominator = amount_numeric.tail(window).sum(min_count=1)
             result[f"flow_proxy_{window}d_pct"] = (
@@ -153,7 +168,8 @@ def build_metric_table(
     out["rs_5d"] = out["ret_5d"] - out.groupby("kind")["ret_5d"].transform("median")
     out["rs_10d"] = out["ret_10d"] - out.groupby("kind")["ret_10d"].transform("median")
     out["rs_20d"] = out["ret_20d"] - out.groupby("kind")["ret_20d"].transform("median")
-    direct_acceleration = out["flow_1d_direct_pct"] - out["flow_5d_direct_pct"] / 5.0
+    # Vendor multi-day ratio semantics have not been verified. Do not divide by 5.
+    direct_acceleration = pd.Series(np.nan,index=out.index)
     proxy_acceleration = out.get("flow_proxy_1d_pct", np.nan) - out.get("flow_proxy_5d_pct", np.nan)
     same_direct_source = out["flow_1d_direct_pct"].notna() & out["flow_5d_direct_pct"].notna()
     same_proxy_source = (
@@ -165,7 +181,7 @@ def build_metric_table(
     )
     out["flow_acceleration_source"] = np.select(
         [same_direct_source, same_proxy_source],
-        ["东方财富同口径(日值-5日均值)", "CMF同口径变化"],
+        ["东方财富多日净占比口径未核实", "CMF同口径变化"],
         default="不可比/缺失",
     )
     return add_amount_share(out)
@@ -174,6 +190,8 @@ def build_metric_table(
 def _rank01(s: pd.Series, higher_is_better: bool = True, neutral: float = 0.5) -> pd.Series:
     numeric = pd.to_numeric(s, errors="coerce")
     ranked = numeric.rank(pct=True, method="average", ascending=higher_is_better)
+    if numeric.notna().sum() >= 3 and numeric.nunique(dropna=True)==1:
+        ranked = ranked.where(numeric.isna(), .5)
     return ranked
 
 
@@ -269,6 +287,56 @@ def _ignition_history_coverage(frame: pd.DataFrame) -> pd.Series:
     return frame[present].apply(pd.to_numeric, errors="coerce").notna().mean(axis=1)
 
 
+# Daily-only ignition weights. Optional snapshots are diagnostics, never prerequisites.
+DAILY_IGNITION_WEIGHTS = {
+    "rs_accel_3d": .15, "historical_rank_change_3d": .10,
+    "amount_ratio_1_prior20": .10, "amount_ratio_5_prior20": .10,
+    "acceleration": .10, "breakout_prior20_pct": .10,
+    "downside_resilience": .10, "contraction_signal": .05,
+    "positive_days_10": .10, "price_efficiency_5d": .10,
+}
+IGNITION_THRESHOLDS = {"seed":60, "ignition":72, "coverage":.75, "min_history":25,
+                       "min_peers":3, "max_ret5":8, "max_ret10":18}
+
+
+def daily_ignition(group):
+    """Same-source cross-sectional rank; no live flow or snapshots required."""
+    x=group.copy()
+    def col(name):
+        return pd.to_numeric(x.get(name,pd.Series(np.nan,index=x.index)),errors="coerce")
+    prior=col("ret_5d_prior_3d")
+    prior_rs=prior-prior.median()
+    x["rs_accel_3d"]=col("rs_5d")-prior_rs
+    x["downside_resilience"]=col("drawdown_10d")
+    x["contraction_signal"]=-col("volatility_ratio_5_20")
+    # Flat/identical values are neutral; <3 valid peers is missing, not a top rank.
+    for name in DAILY_IGNITION_WEIGHTS:
+        v=col(name)
+        if v.notna().sum()<3:
+            x[name]=np.nan
+    scores=_weighted_score(x,DAILY_IGNITION_WEIGHTS)
+    for name in scores.filter(like="_contribution"):
+        x["ignition_"+name]=scores[name]
+    crowd=((col("ret_5d")-8).clip(lower=0)*.9+(col("ret_10d")-15).clip(lower=0)*.45).clip(upper=22)
+    x["ignition_raw_score"]=scores["raw_score"]
+    x["ignition_coverage"]=scores["coverage"]
+    x["ignition_score"]=(scores["rank_score"]-crowd.fillna(0)).clip(0,100)
+    x["ignition_crowding_penalty"]=crowd
+    t=IGNITION_THRESHOLDS
+    basic=(col("history_days")>=t["min_history"]) & (len(x)>=t["min_peers"]) & (scores["coverage"]>=t["coverage"]) & (col("ret_5d")<t["max_ret5"]) & (col("ret_10d")<t["max_ret10"]) & ~x["history_source"].astype(str).str.contains("合成")
+    improving=(col("rs_accel_3d")>0) & (col("rs_5d")>0) & (col("slope_3d")>0)
+    absolute=(col("ret_5d")>0) & (col("slope_5d")>0)
+    activity=(col("amount_ratio_1_prior20")>=1.15) | (col("amount_ratio_5_prior20")>=1.1)
+    x["ignition_seed_gate"]=basic & improving
+    x["ignition_absolute_gate"]=absolute
+    x["ignition_activity_gate"]=activity
+    x["ignition_gate"]=basic & improving & absolute & activity
+    x["ignition_blockers"]=["；".join(label for label,ok in
+        (("样本/覆盖/拥挤门槛",b),("相对强度改善",i),("绝对上行",a),("成交活跃",v)) if not ok)
+        for b,i,a,v in zip(basic,improving,absolute,activity)]
+    return x
+
+
 def score_boards(metrics: pd.DataFrame) -> pd.DataFrame:
     if metrics.empty:
         return metrics
@@ -308,7 +376,7 @@ def score_boards(metrics: pd.DataFrame) -> pd.DataFrame:
     }
     config_hash = hashlib.sha256(repr((main_groups, candidate_weights, ignition_weights,
                                        MARKET_CONFIRMATION_WEIGHTS, EXHAUSTION_WEIGHTS,
-                                       .65, .45, 80, 72, "same-source-v1")).encode()).hexdigest()[:16]
+                                       DAILY_IGNITION_WEIGHTS, IGNITION_THRESHOLDS, .65, .45, 80, 72, "same-source-v3")).encode()).hexdigest()[:16]
     for _, g in metrics.groupby(["kind", "history_source"], sort=False):
         x = g.copy()
         x["comparison_peer_count"] = len(x)
@@ -342,6 +410,9 @@ def score_boards(metrics: pd.DataFrame) -> pd.DataFrame:
         early_crowding = ((x["ret_5d"] - 8).clip(lower=0) * .9 + (x["ret_10d"] - 15).clip(lower=0) * .45).clip(upper=22)
         x["ignition_score"] = (x["ignition_score"] - early_crowding.fillna(0)).clip(0, 100)
         x["ignition_history_coverage"] = _ignition_history_coverage(x)
+        x["legacy_ignition_score"] = x["ignition_score"]
+        x["legacy_ignition_coverage"] = x["ignition_coverage"]
+        x = daily_ignition(x)
 
         tightness = ((18 - x["box_range_20d_pct"]) / 12).clip(0, 1)
         flatness = (1 - x["slope_20d"].abs() / .50).clip(0, 1)
@@ -377,7 +448,7 @@ def score_boards(metrics: pd.DataFrame) -> pd.DataFrame:
             ("同源可比板块不足3个", row.comparison_peer_count < 3),
             ("确认分不足80", row.mainline_score < 80),
         ) if failed) for row in x.itertuples()]
-        x["structure_status"] = np.where(breadth.notna(), "广度已验证", "成分结构未验证")
+        x["structure_status"] = np.where(breadth.notna(), "目录广度参考/非时间戳验证", "成分结构未验证")
         candidate_ok = (x["slope_3d"] > 0) & (x["acceleration"] > 0) & (x["ret_10d"] < 18)
         x["absolute_strength_state"] = np.select(
             [(x["ret_5d"] > 0) & (x["slope_5d"] > 0),
@@ -389,12 +460,11 @@ def score_boards(metrics: pd.DataFrame) -> pd.DataFrame:
         x.loc[(x["mainline_score"] >= 68) & main_ok, "status"] = "主线观察"
         x.loc[(x["mainline_score"] >= 80) & main_ok, "status"] = "主线核心"
 
-        # Seed/Ignition 是轨迹型标签；至少 40% 的轨迹字段可用才允许进入。
-        trajectory_ok = (x["ignition_history_coverage"] >= .40) | (x["history_days"] >= 20)
+        # Early candidates are separate from confirmed leaders; no snapshot requirement.
         x["lifecycle"] = "Dormant"
         x.loc[(x["mainline_score"] >= 62) & main_ok, "lifecycle"] = "Diffusion"
-        x.loc[(x["ignition_score"] >= 60) & (x["ret_5d"] < 8) & trajectory_ok, "lifecycle"] = "Seed"
-        x.loc[(x["ignition_score"] >= 72) & (x["ret_5d"] < 8) & trajectory_ok, "lifecycle"] = "Ignition"
+        x.loc[(x["ignition_score"] >= IGNITION_THRESHOLDS["seed"]) & x["ignition_seed_gate"], "lifecycle"] = "Seed"
+        x.loc[(x["ignition_score"] >= IGNITION_THRESHOLDS["ignition"]) & x["ignition_gate"], "lifecycle"] = "Ignition"
         x.loc[(x["mainline_score"] >= 80) & main_ok, "lifecycle"] = "Mainline"
         x.loc[(x["crowding_penalty"] >= 8) & (x["mainline_score"] >= 65), "lifecycle"] = "Crowded"
         x.loc[(x["mainline_score"] >= 60) & (x["slope_3d"] < 0) & (x["acceleration"] < 0), "lifecycle"] = "Decay"

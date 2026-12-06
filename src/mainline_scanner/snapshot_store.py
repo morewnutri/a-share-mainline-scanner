@@ -11,7 +11,7 @@ from .trading_calendar import is_market_session
 
 
 KEYS = ["kind", "code", "history_source"]
-MODEL_VERSION = "quant-v2"
+MODEL_VERSION = "quant-v3-research"
 
 
 @dataclass(frozen=True)
@@ -112,8 +112,11 @@ class SnapshotStore:
             elif trade_date < market_as_of and str(frame["run_mode"].iloc[0]) == "close":
                 close_by_date[trade_date] = ref
         closes = [close_by_date[day] for day in sorted(close_by_date)]
-        prior_1d = closes[-1] if closes else None
-        prior_3d = closes[-3] if len(closes) >= 3 else None
+        import exchange_calendars as xcals
+        cal=xcals.get_calendar("XSHG")
+        expected=pd.DatetimeIndex(cal.sessions_in_range(market_as_of-pd.Timedelta(days=30),market_as_of)).tz_localize(None).normalize()
+        prior_1d=close_by_date.get(expected[-2]) if len(expected)>=2 else None
+        prior_3d=close_by_date.get(expected[-4]) if len(expected)>=4 else None
         return (
             self._read(intraday) if intraday else None,
             self._read(prior_1d) if prior_1d else None,

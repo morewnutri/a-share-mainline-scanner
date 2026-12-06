@@ -132,15 +132,16 @@ def replay_rotation_daily(boards, histories, market, output_dir, count=50, top_k
                 relative_days=daily.gt(daily.median(axis=1),axis=0).sum()
                 hit=(ret>0)&(ret.rank(pct=True)>=.8)&(relative_days>=int(np.ceil(horizon*.6)))
                 dd=(price/price.cummax()-1).min()
-                eligible=g[g["code"].isin(ret.index)]
-                methods=[("新模型",eligible[eligible["lifecycle"].isin(["Seed","Ignition"])],"ignition_score"),
-                         ("旧火种分(日线可用部分)",eligible,"legacy_ignition_score"),
-                         ("5日动量",eligible,"ret_5d"),
-                         ("相对强度加速度",eligible,"rs_accel_3d")]
+                # Pick from signal-date universe BEFORE checking future availability.
+                methods=[("新模型",g[g["lifecycle"].isin(["Seed","Ignition"])],"ignition_score"),
+                         ("旧火种分(日线可用部分)",g,"legacy_ignition_score"),
+                         ("5日动量",g,"ret_5d"),
+                         ("相对强度加速度",g,"rs_accel_3d")]
                 for method,candidates,col in methods:
-                    picks=candidates.dropna(subset=[col]).nlargest(top_k,col)
+                    chosen=candidates.dropna(subset=[col]).sort_values([col,"code"],ascending=[False,True]).head(top_k)
+                    picks=chosen[chosen["code"].isin(ret.index)]
                     details.append({"signal_date":day,"kind":kind,"source":source,"horizon":horizon,"method":method,
-                        "eligible_count":len(eligible),"selected_count":len(picks),"hit_count":int(hit.reindex(picks["code"]).sum()),
+                        "eligible_count":len(g),"signal_count":len(chosen),"censored_count":len(chosen)-len(picks),"selected_count":len(picks),"hit_count":int(hit.reindex(picks["code"]).sum()),
                         "random_expected_hit_rate":float(hit.mean()),
                         "mean_return_pct":float(ret.reindex(picks["code"]).mean()*100) if len(picks) else np.nan,
                         "mean_excess_pct":float((ret.reindex(picks["code"])-ret.median()).mean()*100) if len(picks) else np.nan,
@@ -152,7 +153,7 @@ def replay_rotation_daily(boards, histories, market, output_dir, count=50, top_k
         for (method,horizon),g in detail.groupby(["method","horizon"]):
             n=int(g["selected_count"].sum())
             summary.append({"模型":method,"未来交易日":horizon,"评估组数":len(g),"有候选组数":int(g["selected_count"].gt(0).sum()),
-                "候选次数":n,"命中数":int(g["hit_count"].sum()),"命中率":g["hit_count"].sum()/n if n else np.nan,
+                "信号次数":int(g["signal_count"].sum()),"删失次数":int(g["censored_count"].sum()),"有效候选次数":n,"命中数":int(g["hit_count"].sum()),"命中率":g["hit_count"].sum()/n if n else np.nan,
                 "随机基准命中率":float(np.average(g["random_expected_hit_rate"],weights=g["selected_count"])) if n else np.nan,
                 "平均超额收益%":float(np.average(g.loc[g["selected_count"]>0,"mean_excess_pct"],weights=g.loc[g["selected_count"]>0,"selected_count"])) if n else np.nan,
                 "平均最大回撤%":float(np.average(g.loc[g["selected_count"]>0,"mean_max_drawdown_pct"],weights=g.loc[g["selected_count"]>0,"selected_count"])) if n else np.nan})

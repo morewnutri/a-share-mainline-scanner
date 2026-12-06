@@ -89,7 +89,18 @@ def run(args: argparse.Namespace) -> dict[str, Path]:
     market_as_of = expected_close_session(pd.Timestamp(end), captured_at)
     logging.info("CLOSE_ONLY：本次仅使用完整交易日 %s；盘中不声称实时预测", market_as_of.date())
     logging.info("扫描 %d 个板块，日期 %s 至 %s", len(boards), start, end)
-    fetched = provider.get_histories(boards, start.strftime("%Y%m%d"), end.strftime("%Y%m%d"), args.workers)
+    # Freeze the completed session at scan start, even if downloading crosses 15:15.
+    fetched = provider.get_histories(boards, start.strftime("%Y%m%d"), market_as_of.strftime("%Y%m%d"), args.workers)
+    import exchange_calendars as xcals
+    cal=xcals.get_calendar("XSHG")
+    expected=pd.DatetimeIndex(cal.sessions_in_range(market_as_of-pd.Timedelta(days=100),market_as_of)).tz_localize(None).normalize()
+    board_names={(str(row.kind),str(row.code)):str(row.name) for row in boards.itertuples()}
+    for key,h in list(fetched.histories.items()):
+        dates=pd.DatetimeIndex(pd.to_datetime(h["date"],errors="coerce")).normalize()
+        required=expected[expected>=dates.min()][-60:]
+        if len(required)<12 or not set(required).issubset(set(dates)) or dates.max()!=market_as_of:
+            fetched.failures.append({"kind":key[0],"code":key[1],"name":board_names.get(key,key[1]),"error":"最近60日交易日缺口或截止日期异常"})
+            del fetched.histories[key]
     flows = provider.get_fund_flows(args.board_types) if market_as_of.date() == captured_at.date() else pd.DataFrame()
     # Isolate indicative provider snapshots before any derived score or amount-share calculation.
     safe_boards=boards.drop(columns=["breadth","up_count","down_count","snapshot_return","snapshot_amount","snapshot_turnover","leader_stock"],errors="ignore")
@@ -144,7 +155,7 @@ def run(args: argparse.Namespace) -> dict[str, Path]:
         raise RuntimeError("没有获得足够的有效板块数据，请检查网络、日期或 AKShare 接口状态")
     failures = pd.DataFrame(fetched.failures)
     audit, audit_summary = build_completeness_audit(
-        source_boards, boards, fetched.histories, fetched.failures, flows, scored,
+        source_boards, boards, fetched.histories, fetched.failures, pd.DataFrame(), scored,
     )
     paths = write_outputs(
         scored, fetched.histories, failures, args.output_dir, audit, audit_summary, market,

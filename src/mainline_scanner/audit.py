@@ -23,6 +23,7 @@ def build_completeness_audit(
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """对账源全集、过滤后目标、历史行情、资金流与最终评分五个阶段。"""
     source = source_boards[["kind", "code", "name"]].copy()
+    source["catalog_source"] = source_boards.get("目录来源",pd.Series("未标记",index=source_boards.index))
     source["kind"] = source["kind"].astype(str)
     source["code"] = source["code"].astype(str)
     source["source_duplicate_code"] = source.duplicated(["kind", "code"], keep=False)
@@ -76,7 +77,7 @@ def build_completeness_audit(
         error = failure_map.get(key, "")
         scored_row = scored_map.get(key, {})
         record: dict[str, object] = {
-            "kind": row.kind, "code": row.code, "name": row.name,
+            "kind": row.kind, "code": row.code, "name": row.name, "catalog_source":row.catalog_source,
             "source_duplicate_code": bool(row.source_duplicate_code),
             "source_duplicate_name": bool(row.source_duplicate_name),
             "intentional_filter": intentional_filter,

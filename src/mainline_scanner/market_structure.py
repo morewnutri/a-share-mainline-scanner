@@ -524,7 +524,8 @@ def apply_coverage_scope(scored,boards):
     out["category_scored_count"]=out["kind"].map(valid).fillna(0)
     out["category_coverage"]=out["category_scored_count"]/out["category_target_count"].replace(0,np.nan)
     out["category_rank_eligible"]=out["category_coverage"].ge(PARAMS["coverage"])
-    out["research_pool_before_coverage"]=out["research_pool"]
+    if "research_pool_before_coverage" not in out:
+        out["research_pool_before_coverage"]=out["research_pool"]
     limited=~out["category_rank_eligible"]
     opportunity=out["research_pool"].isin(["当前主线","扩散强势观察","新主线形成","潜伏观察","强势调整/分歧"])
     out.loc[limited&opportunity,"research_pool"]="低覆盖样本观察"

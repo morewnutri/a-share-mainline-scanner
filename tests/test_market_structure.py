@@ -60,3 +60,54 @@ def test_stock_namespace():
     assert stock_code("688001")=="sh.688001"
     assert stock_code("300001")=="sz.300001"
     assert stock_code("399001") is None
+
+
+def test_broad_collapse_does_not_require_widening_top_premium():
+    days=sessions_to(DAY,81)
+    n=20
+    # All boards initially rise together, then lose participation together.
+    bm=np.r_[np.zeros(75),[-.002]*6]
+    benchmark=pd.Series(100*np.cumprod(1+bm),index=days)
+    board_returns=np.r_[np.zeros(70),[.012]*6,[-.03]*5]
+    panel=pd.DataFrame({("concept",str(i)):100*np.cumprod(1+board_returns) for i in range(n)},index=days)
+    panel.columns=pd.MultiIndex.from_tuples(panel.columns)
+    boards=pd.DataFrame({"kind":["concept"]*n,"code":[str(i) for i in range(n)]})
+    summary,_=index_structure(panel,benchmark,boards)
+    row=summary.iloc[-1]
+    assert bool(row["collapse_watch"])
+    assert not bool(row["narrowing_watch"])
+    assert row["breadth_risk_state"]=="广泛强势瓦解"
+    boards=pd.concat([boards,pd.DataFrame({"kind":["concept"]*n,"code":[str(i+n) for i in range(n)]})])
+    summary,_=index_structure(panel,benchmark,boards)
+    assert pd.isna(summary.iloc[-1]["collapse_watch"])
+
+
+def test_short_term_slowdown_is_not_confirmed_decay():
+    from mainline_scanner.analysis import classify_pullback
+    d={"lifecycle":"Mainline","slope_3d":-1.,"acceleration":-2.,"ret_5d_prior_3d":8.,"ret_10d_prior_3d":12.,
+       "mainline_score":81.,"prior_support10":95.,"prior_ma20":100.,"prior_vol20_pct":2.,
+       "last_close":105.,"rs_accel_3d":-1.,"rs_5d":3.,"ret_3d":-2.,"ret_10d":8.,"amount_ratio_1_prior20":.8}
+    a=classify_pullback(pd.DataFrame([d]))
+    assert a.iloc[0]["lifecycle"]=="Pullback"
+    assert a.iloc[0]["legacy_lifecycle"]=="Decay"
+    a=classify_pullback(pd.DataFrame([{**d,"amount_ratio_1_prior20":1.5}]))
+    assert a.iloc[0]["lifecycle"]=="Divergence"
+    a=classify_pullback(pd.DataFrame([{**d,"last_close":90.,"rs_5d":-3.,"ret_3d":-8.}]))
+    assert a.iloc[0]["lifecycle"]=="Decay"
+    a=classify_pullback(pd.DataFrame([{**d,"last_close":90.,"rs_5d":-3.,"ret_3d":-8.,"prior_support10":np.nan}]))
+    assert a.iloc[0]["lifecycle"]!="Decay"
+
+
+def test_licensed_index_and_constituent_identity():
+    import pytest
+    from mainline_scanner.licensed_data import LicensedTHS
+    from types import SimpleNamespace
+    catalog=pd.DataFrame({"ts_code":["886058.TI"],"name":["华为昇腾"],"count":[2],"type":["N"],"exchange":["A"]})
+    member=pd.DataFrame({"ts_code":["886058.TI"]*2,"con_code":["000001.SZ","600001.SH"]})
+    api=SimpleNamespace(ths_index=lambda **kw:catalog,ths_member=lambda **kw:member)
+    source=LicensedTHS(api)
+    assert source.members("concept","华为昇腾")[0]=={"000001","600001"}
+    with pytest.raises(LookupError): source.members("concept","华为昇腾",index_code="885957")
+    with pytest.raises(LookupError): source.members("concept","算力")
+    api.ths_member=lambda **kw:member.iloc[:1]
+    with pytest.raises(ValueError): source.members("concept","华为昇腾")

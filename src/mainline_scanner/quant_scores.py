@@ -57,8 +57,8 @@ def add_quant_radar(scored: pd.DataFrame) -> pd.DataFrame:
         # Do not promote it to confirmed Mainline or remove independent risk flags.
         x["research_pool"] = np.select(
             [x["risk_alert"] | x["lifecycle"].isin(["Decay","Crowded"]), x["lifecycle"].eq("Mainline"),
-             x["lifecycle"].eq("Diffusion"), x["lifecycle"].eq("Ignition"), x["lifecycle"].eq("Seed")],
-            ["风险观察","当前主线","扩散强势观察","新主线形成","潜伏观察"],default="普通观察")
+             x["lifecycle"].isin(["Pullback","Divergence"]), x["lifecycle"].eq("Diffusion"), x["lifecycle"].eq("Ignition"), x["lifecycle"].eq("Seed")],
+            ["风险观察","当前主线","强势调整/分歧","扩散强势观察","新主线形成","潜伏观察"],default="普通观察")
         x["research_permission"] = "研究候选；无独立开仓授权"
         x["quant_phase"] = np.select(
             [x["lifecycle"].eq("Mainline"), x["lifecycle"].isin(["Seed", "Ignition"]),

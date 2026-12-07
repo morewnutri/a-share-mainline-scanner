@@ -32,7 +32,7 @@ FOCUS_QUERIES = {"华为昇腾/算力":["华为","昇腾","晟腾","算力","东
 
 
 def build_focus_audit(audit, scored):
-    cols = ["kind","code","name","research_pool","lifecycle","legacy_lifecycle","pullback_evidence","mainline_nature","member_type","member_error","mainline_score","ignition_score","exhaustion_score","ret_1d","ret_5d","ret_10d","rs_5d","amount_ratio_1_prior20","amount_ratio_5_prior20","mainline_blockers","ignition_blockers"]
+    cols = ["kind","code","name","research_pool","lifecycle","legacy_lifecycle","pullback_evidence","prior_ret5_rank","lifecycle_support_break","lifecycle_relative_loss","lifecycle_displacement","mainline_nature","member_type","member_error","mainline_score","ignition_score","exhaustion_score","ret_1d","ret_5d","ret_10d","rs_5d","amount_ratio_1_prior20","amount_ratio_5_prior20","mainline_blockers","ignition_blockers"]
     base=audit[[c for c in ("kind","code","name","catalog_source","audit_status","history_source","行情获取路径","供应商目录代码","供应商指数代码","history_rows","history_end","fetch_error","in_final_scoring") if c in audit]].copy()
     fields=scored[[c for c in cols if c in scored]].drop(columns="name",errors="ignore")
     base=base.merge(fields,on=["kind","code"],how="left",validate="one_to_one") if not base.duplicated(["kind","code"]).any() else base.merge(fields,on=["kind","code"],how="left")
@@ -49,7 +49,7 @@ def build_focus_audit(audit, scored):
 
 def current_strength_table(scored):
     # Transparent descriptive view, not an alternative confirmation rule.
-    cols=["kind","code","name","history_source","as_of","ret_1d","ret_5d","ret_10d","rs_5d","mainline_score","ignition_score","exhaustion_score","lifecycle","legacy_lifecycle","pullback_evidence","research_pool","mainline_nature","member_type","mainline_blockers","amount_ratio_1_prior20","amount_ratio_5_prior20"]
+    cols=["kind","code","name","history_source","as_of","ret_1d","ret_5d","ret_10d","rs_5d","mainline_score","ignition_score","exhaustion_score","lifecycle","legacy_lifecycle","pullback_evidence","prior_ret5_rank","lifecycle_support_break","lifecycle_relative_loss","lifecycle_displacement","research_pool","mainline_nature","member_type","mainline_blockers","amount_ratio_1_prior20","amount_ratio_5_prior20"]
     return scored[[c for c in cols if c in scored]].sort_values(["ret_5d","ret_10d"],ascending=False,na_position="last")
 
 
@@ -185,7 +185,7 @@ def run(args: argparse.Namespace) -> dict[str, Path]:
         pd.DataFrame(validation,columns=["kind","model","eligible_days","risk_days","alert_days","correct_alert_days","false_alert_days","precision","recall","risk_base_rate","horizon"]).to_csv(args.output_dir/"结构风险客观验证.csv",index=False,encoding="utf-8-sig")
         structure=v4.attach_member_summary(structure,scored,market_as_of)
         structure.to_csv(args.output_dir/"市场结构20日回放.csv",index=False,encoding="utf-8-sig")
-        cols=["kind","code","name","research_pool","lifecycle","legacy_lifecycle","pullback_evidence","mainline_nature","index_behavior","member_type","ret_5d","mainline_score","ignition_score","exhaustion_score","beta60","vol_ratio60","down_excess_pp","down_hit_ratio","member_count","valid_members","member_coverage","member_breadth_1d","member_breadth_5d","member_breadth_change_pp","member_narrowing_watch","relative_breadth_1d","market_breadth_basis","market_sample_coverage","median_return5_pct","core_return5_pct","core_premium_pp","core_excess5_pp","core_persistence","core_amount_share_change","strong_member_ratio","core_codes","member_mapping_basis","member_error"]
+        cols=["kind","code","name","research_pool","lifecycle","legacy_lifecycle","pullback_evidence","prior_ret5_rank","lifecycle_support_break","lifecycle_relative_loss","lifecycle_displacement","mainline_nature","index_behavior","member_type","ret_5d","mainline_score","ignition_score","exhaustion_score","beta60","vol_ratio60","down_excess_pp","down_hit_ratio","member_count","valid_members","member_coverage","member_breadth_1d","member_breadth_5d","member_breadth_change_pp","member_narrowing_watch","relative_breadth_1d","market_breadth_basis","market_breadth_value","market_breadth_coverage","market_sample_coverage","median_return5_pct","core_return5_pct","core_premium_pp","core_excess5_pp","core_persistence","core_amount_share_change","strong_member_ratio","core_codes","member_mapping_basis","member_error"]
         scored.reindex(columns=cols).sort_values("ret_5d",ascending=False).to_csv(args.output_dir/"主线性质及核心股.csv",index=False,encoding="utf-8-sig")
         latest=structure.loc[structure["date"].eq(market_as_of.date().isoformat())] if not structure.empty else structure
         # pandas converts missing values to JSON null; no NaN or stale carryover.
@@ -229,7 +229,7 @@ def run(args: argparse.Namespace) -> dict[str, Path]:
         except Exception as exc:
             logging.exception("历史回放失败；当日扫描仍保留，不能声称通过历史验证")
             (args.output_dir/"历史回放错误.txt").write_text(str(exc),encoding="utf-8")
-    pool_cols=[c for c in ("kind","code","name","research_pool","lifecycle","legacy_lifecycle","pullback_evidence","mainline_score","ignition_score","exhaustion_score","exhaustion_coverage","risk_alert","ret_5d","ret_10d","mainline_blockers","research_permission") if c in scored]
+    pool_cols=[c for c in ("kind","code","name","research_pool","lifecycle","legacy_lifecycle","pullback_evidence","prior_ret5_rank","lifecycle_support_break","lifecycle_relative_loss","lifecycle_displacement","mainline_score","ignition_score","exhaustion_score","exhaustion_coverage","risk_alert","ret_5d","ret_10d","mainline_blockers","research_permission") if c in scored]
     scored[pool_cols].sort_values(["research_pool","ignition_score"],ascending=[True,False]).to_csv(args.output_dir/"研究候选池.csv",index=False,encoding="utf-8-sig")
     try:
         clusters,pairs=build_theme_clusters(scored,fetched.histories,args.cache_dir,captured_at)
@@ -246,12 +246,12 @@ def run(args: argparse.Namespace) -> dict[str, Path]:
     functions=(_return,_log_slope,calculate_board_metrics,_rank01,_weighted_score,_grouped_score,daily_ignition,classify_pullback,score_boards,enrich_market_history,_combine,add_quant_radar,add_switch_signals,replay_rotation_daily,build_theme_clusters,build_focus_audit,current_strength_table)
     (args.output_dir/"实际计算函数.txt").write_text("\n\n".join(inspect.getsource(fn) for fn in functions)+"\n\n"+inspect.getsource(v4),encoding="utf-8")
     pd.DataFrame([{"参数":k,"值":value} for k,value in v4.PARAMS.items()]).to_csv(args.output_dir/"V4结构参数.csv",index=False,encoding="utf-8-sig")
-    audit_cols=[c for c in scored if c in ("kind","code","name","lifecycle","legacy_lifecycle","pullback_evidence","research_pool","risk_alert","ignition_score","legacy_ignition_score","ignition_coverage","ignition_seed_gate","ignition_gate","ignition_absolute_gate","ignition_activity_gate","ignition_blockers","mainline_score","mainline_blockers","exhaustion_score","ret_5d","rs_5d","rs_accel_3d","historical_rank_change_3d","amount_ratio_1_prior20","amount_ratio_5_prior20","breakout_prior20_pct","drawdown_10d","price_efficiency_5d","switch_from","switch_reason","benchmark_source","scan_mode") or (c.startswith("ignition_") and c.endswith("_contribution"))]
+    audit_cols=[c for c in scored if c in ("kind","code","name","lifecycle","legacy_lifecycle","pullback_evidence","prior_ret5_rank","lifecycle_support_break","lifecycle_relative_loss","lifecycle_displacement","research_pool","risk_alert","ignition_score","legacy_ignition_score","ignition_coverage","ignition_seed_gate","ignition_gate","ignition_absolute_gate","ignition_activity_gate","ignition_blockers","mainline_score","mainline_blockers","exhaustion_score","ret_5d","rs_5d","rs_accel_3d","historical_rank_change_3d","amount_ratio_1_prior20","amount_ratio_5_prior20","breakout_prior20_pct","drawdown_10d","price_efficiency_5d","switch_from","switch_reason","benchmark_source","scan_mode") or (c.startswith("ignition_") and c.endswith("_contribution"))]
     scored[audit_cols].sort_values("ignition_score",ascending=False).to_csv(args.output_dir/"新主线决策明细.csv",index=False,encoding="utf-8-sig")
     print("\n=== 数据完整性 ===")
     print(audit_summary.to_string(index=False))
     print("\n=== 主要筛选条件 ===")
-    print("V4.1调整/分歧/退潮：前期上涨背景+短期转弱；确认退潮须价格跌破此前10日支撑和20日均价、相对强度转负且3日跌幅超过2倍此前20日波动率；旧标签保留。")
+    print("V4.1调整/分歧/退潮：前期5日涨幅同源排名前30%且5/10日上涨+短期转弱；确认退潮须价格跌破此前10日支撑和20日均价、相对强度转负且3日跌幅超过2倍此前20日波动率；旧标签保留。")
     print("V4主线性质：独立于V3生命周期；核心股以前5日排序确定、后5日检验；宽度使用固定可比板块集合，覆盖不足不触发预警；防御性根据60日beta、波动和下跌日超额；不授权仓位。")
     print("当前主线：lifecycle = Mainline；主线分 ≥ 80、覆盖率 ≥ 65%、5日趋势 > 0、10日收益 > 0，已知广度 ≥ 45%；排除合成指数，且同源可比板块 ≥ 3。")
     print("潜在主线：日线火种分≥60/72，覆盖≥75%，历史≥25，同源≥3，5日收益<8%、10日收益<18%，相对强度及短趋势改善；Ignition还要求绝对上行和成交活跃。无需历史快照。")

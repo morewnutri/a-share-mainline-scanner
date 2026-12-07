@@ -45,7 +45,7 @@ def readable_table(frame):
             "audit_status":"数据状态","fetch_error":"取数失败原因","in_final_scoring":"是否参与评分",
             "history_end":"日线截止日","history_rows":"日线数","scan_target":"目标数","final_scored":"成功评分数",
             "target_coverage_pct":"覆盖率%","omitted_from_scoring":"遗漏数",
-            "mainline_nature":"主线性质","index_behavior":"防御行为","member_type":"成分结构","member_error":"成分核查失败原因","member_mapping_basis":"成分口径","member_coverage":"成分覆盖率(0-1)","valid_members":"有效成分数","member_count":"名单数量","member_breadth_1d":"当日上涨比例(0-1)","member_breadth_5d":"5日上涨比例(0-1)","member_breadth_change_pp":"广度变化pp","relative_breadth_1d":"相对广度(0-1)","core_codes":"前期核心股代码","core_return5_pct":"核心股5日收益%","core_premium_pp":"核心股溢价pp","core_persistence":"核心持续性(0-1)","core_amount_share_change":"核心成交占比变化(0-1)","beta60":"60日贝塔","vol_ratio60":"60日波动比","strong_board_pct":"强势板块比例%","positive_board_pct":"上涨板块比例%","strong_width_change_5d_pp":"强势宽度5日变化pp","defensive_share_of_outperformers_pct":"跑赢板块中防御比例%","narrowing_watch":"收窄观察","defensive_rotation_watch":"防御轮动观察","quality":"覆盖质量","signal_quality":"提示可信度","leader_retention_pct":"领先集合留存%","top_decile_gap_pp":"头部与中位数差pp","date":"交易日"}
+            "mainline_nature":"主线性质","index_behavior":"防御行为","member_type":"成分结构","member_error":"成分核查失败原因","member_mapping_basis":"成分口径","member_coverage":"成分覆盖率(0-1)","valid_members":"有效成分数","member_count":"名单数量","member_breadth_1d":"当日上涨比例(0-1)","member_breadth_5d":"5日上涨比例(0-1)","member_breadth_change_pp":"广度变化pp","relative_breadth_1d":"相对广度(0-1)","core_codes":"前期核心股代码","core_return5_pct":"核心股5日收益%","core_premium_pp":"核心股溢价pp","core_persistence":"核心持续性(0-1)","core_amount_share_change":"核心成交占比变化(0-1)","beta60":"60日贝塔","vol_ratio60":"60日波动比","strong_board_pct":"强势板块比例%","positive_board_pct":"上涨板块比例%","strong_width_change_5d_pp":"强势宽度5日变化pp","defensive_share_of_outperformers_pct":"跑赢板块中防御比例%","narrowing_watch":"收窄观察","defensive_rotation_watch":"防御轮动观察","quality":"覆盖质量","signal_quality":"提示可信度","leader_retention_pct":"领先集合留存%","top_decile_gap_pp":"头部与中位数差pp","date":"交易日","legacy_lifecycle":"旧版状态","pullback_evidence":"调整/退潮依据","breadth_risk_state":"宽度风险状态","broad_weakness_watch":"广泛弱势","collapse_watch":"广泛瓦解","expansion_watch":"扩散观察","eligible_days":"有效观察日","risk_days":"未来风险日","alert_days":"预警日","correct_alert_days":"正确预警","false_alert_days":"误报日","precision":"命中率","recall":"召回率","risk_base_rate":"风险基准比例","model":"模型","horizon":"未来交易日","target_count":"目标数","matched_count":"可比数","coverage":"覆盖率(0-1)","positive_5d_board_pct":"5日上涨板块%","median_5d_pct":"5日收益中位数%","benchmark_5d_pct":"基准5日收益%","gap_change_5d_pp":"头部溢价变化pp","defensive_share_change_5d_pp":"防御占比变化pp","limit_up_pool_source":"涨停池来源","limit_up_membership_source":"涨停成分口径"}
     table=frame.rename(columns=labels).to_html(index=False,escape=True,na_rep="—",float_format=lambda v:f"{v:.3f}",classes="ashare-table",border=0)
     return """<style>
     .ashare-readable {background:#ffffff !important;color:#172033 !important;color-scheme:light;max-width:100%;max-height:560px;overflow:auto;border:1px solid #cbd5e1;border-radius:8px;margin:8px 0 18px}
@@ -79,6 +79,7 @@ def main() -> None:
     env["PYTHONIOENCODING"]="utf-8"
     # Colab exports its inline backend to children; the isolated venv renders PNGs, not notebook widgets.
     env["MPLBACKEND"]="Agg"
+    print("可选授权行情：已配置（不显示凭证）" if env.get("TUSHARE_TOKEN","").strip() else "免费行情模式；未配置可选Tushare授权")
     digest=hashlib.sha256((repo_root/"pyproject.toml").read_bytes()+str(repo_root).encode()).hexdigest()
     marker=venv/".dependencies_hash"
     if not marker.exists() or marker.read_text()!=digest:
@@ -92,7 +93,7 @@ def main() -> None:
         "from io import BytesIO; fig=plt.figure(); fig.savefig(BytesIO(),format='png'); plt.close(fig); "
         "print('CLI import and Agg PNG rendering: OK',flush=True)"],cwd=repo_root,check=True,env=env)
     if RUN_TESTS:
-        subprocess.run([str(py),"-m","pytest","-q","tests/test_analysis.py","tests/test_research.py","tests/test_snapshot_store.py","tests/test_quant_v2_regressions.py","tests/test_rotation_v3.py","tests/test_colab_runners.py","tests/test_market_structure.py"],cwd=repo_root,check=True,env=env)
+        subprocess.run([str(py),"-m","pytest","-q","tests/test_analysis.py","tests/test_research.py","tests/test_snapshot_store.py","tests/test_quant_v2_regressions.py","tests/test_rotation_v3.py","tests/test_colab_runners.py","tests/test_market_structure.py","tests/test_limit_up_surge.py"],cwd=repo_root,check=True,env=env)
 
     # Matplotlib 可能命中一个“声明支持中文但字形不完整”的字体；按文件绝对路径注册。
     font_candidates = [
@@ -154,7 +155,7 @@ def main() -> None:
     else:
         print("全A市场日线文件缺失：自动尝试独立沪深300基准；全A真实成交占比仍缺失。")
     env["A_SHARE_CHINESE_FONT_PATH"]=str(chinese_font)
-    for filename in ("板块完整评分.csv","板块20日回放.csv","新主线客观验证汇总.csv","新主线客观验证明细.csv","实际计算函数.txt","新主线计算权重.csv","新主线参数.csv","退潮风险权重.csv","新主线决策明细.csv","历史回放错误.txt","研究候选池.csv","主题重叠分组.csv","主题重叠证据.csv","关注主题覆盖审计.csv","板块实际强势排名.csv","主线性质及核心股.csv","市场结构20日回放.csv","market_structure_feedback.json","V4结构错误.txt","V4结构参数.csv"):
+    for filename in ("板块完整评分.csv","板块20日回放.csv","新主线客观验证汇总.csv","新主线客观验证明细.csv","实际计算函数.txt","新主线计算权重.csv","新主线参数.csv","退潮风险权重.csv","新主线决策明细.csv","历史回放错误.txt","研究候选池.csv","主题重叠分组.csv","主题重叠证据.csv","关注主题覆盖审计.csv","板块实际强势排名.csv","主线性质及核心股.csv","市场结构20日回放.csv","market_structure_feedback.json","V4结构错误.txt","V4结构参数.csv","结构风险客观验证.csv"):
         (output_dir/filename).unlink(missing_ok=True)
     scan_result = subprocess.run(command, cwd=repo_root, text=True, capture_output=True,env=env)
     (output_dir/"运行日志.txt").write_text(scan_result.stdout+"\n--- stderr ---\n"+scan_result.stderr,encoding="utf-8")
@@ -178,11 +179,11 @@ def main() -> None:
     import pandas as pd
 
     scored = pd.read_csv(score_file,dtype={"code":"string"})
-    display(Markdown("## V4 数据口径与市场风险约束"))
+    display(Markdown("## V4.1 数据口径与市场风险约束"))
     if (output_dir/"V4结构错误.txt").is_file():
         display(Markdown("**V4结构层失败，以下仅V3数据有效。**"))
         print((output_dir/"V4结构错误.txt").read_text(encoding="utf-8"))
-    for file,title in [("市场结构20日回放.csv","市场结构：20日扩散/收窄与防御性轮动"),("主线性质及核心股.csv","主线性质：全面扩散、核心抱团、防御性"),("V4结构参数.csv","V4结构模型规则参数")]:
+    for file,title in [("市场结构20日回放.csv","市场结构：20日扩散/收窄与防御性轮动"),("主线性质及核心股.csv","主线性质：全面扩散、核心抱团、防御性"),("结构风险客观验证.csv","结构风险：相同观察日、未来5日独立基准下跌验证"),("V4结构参数.csv","V4结构模型规则参数")]:
         p=output_dir/file
         if not p.is_file(): continue
         display(Markdown("## "+title))
@@ -230,7 +231,7 @@ def main() -> None:
     pool_file=output_dir/"研究候选池.csv"
     if pool_file.exists():
         pools=pd.read_csv(pool_file,dtype={"code":"string"})
-        for label,score in [("当前主线","mainline_score"),("扩散强势观察","mainline_score"),("新主线形成","ignition_score"),("潜伏观察","ignition_score"),("风险观察","exhaustion_score")]:
+        for label,score in [("当前主线","mainline_score"),("扩散强势观察","mainline_score"),("强势调整/分歧","mainline_score"),("新主线形成","ignition_score"),("潜伏观察","ignition_score"),("风险观察","exhaustion_score")]:
             display(Markdown("## "+label+"（研究候选，不授权开仓）"))
             display(pools[pools["research_pool"].eq(label)].sort_values(score,ascending=False).head(20))
     cluster_file=output_dir/"主题重叠分组.csv"

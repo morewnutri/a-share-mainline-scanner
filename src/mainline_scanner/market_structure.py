@@ -143,7 +143,7 @@ def stock_code(value):
     if s.startswith(("43","83","87","88","92")): return "bj."+s
     return None
 
-def membership(provider,row,deadline=None):
+def _public_membership(provider,row,deadline=None):
     """Current provider directory, not an archived membership. Fail closed on ambiguous or incomplete pages."""
     namespace=str(row.get("目录来源",""))
     if namespace=="东方财富":
@@ -156,19 +156,20 @@ def membership(provider,row,deadline=None):
         if codes.isna().any() or codes.duplicated().any():
             raise ValueError("成分名单不完整或重复")
         return set(codes), "东方财富当前目录"
-    if namespace=="同花顺" and row["kind"]=="concept":
+    if namespace=="同花顺" and row["kind"] in ("concept","industry"):
         # Require explicit total page count and distinct rows; do not infer a complete set from page one.
         import requests
         from bs4 import BeautifulSoup
         code=str(row["code"])
         if not re.fullmatch(r"\d{6}",code):
             raise ValueError("同花顺目录代码异常")
-        base="https://q.10jqka.com.cn/gn/detail/"
+        base="https://q.10jqka.com.cn/"+("gn" if row["kind"]=="concept" else "thshy")+"/detail/"
         headers={"User-Agent":"Mozilla/5.0","Referer":base+"code/"+code+"/"}
         def page(n):
             if deadline is not None and time.monotonic()>=deadline:
                 raise TimeoutError("成分分页超过本轮时间预算")
-            url=base+"field/264648/order/desc/page/"+str(n)+"/ajax/1/code/"+code
+            # First use the public detail page; later pages must pass the same completeness check.
+            url=base+"code/"+code+"/" if n==1 else base+"field/264648/order/desc/page/"+str(n)+"/ajax/1/code/"+code
             res=requests.get(url,headers=headers,timeout=10)
             res.raise_for_status()
             soup=BeautifulSoup(res.text,"lxml")
@@ -202,6 +203,40 @@ def membership(provider,row,deadline=None):
             raise ValueError("名单为空或重复")
         return set(codes),"同花顺当前目录/分页完整性检查"
     raise ValueError("此目录命名空间暂未支持独立成分查询")
+
+
+def membership(provider,row,deadline=None):
+    """Prefer licensed same-provider members, then public detail page.
+    A 401/403 opens a per-provider circuit; do not retry restricted pages.
+    """
+    namespace=str(row.get("目录来源",""))
+    key=(str(row["kind"]),str(row["code"]))
+    cache=getattr(provider,"_v4_member_cache",None)
+    if cache is None:
+        cache=provider._v4_member_cache={}
+    if key in cache: return cache[key]
+    errors=[]
+    licensed=getattr(provider,"licensed_ths",None)
+    if namespace=="同花顺" and licensed is not None and licensed.enabled:
+        try:
+            result=licensed.members(row["kind"],row["name"],index_code=row["code"] if row["kind"]=="industry" else None)
+            cache[key]=result
+            return result
+        except Exception as exc:
+            errors.append(str(exc))
+    if namespace in getattr(provider,"_v4_member_denied",set()):
+        raise ValueError("供应商成分访问已拒绝，本轮停止重复请求；"+";".join(errors))
+    try:
+        result=_public_membership(provider,row,deadline)
+        cache[key]=result
+        return result
+    except Exception as exc:
+        status=getattr(getattr(exc,"response",None),"status_code",None)
+        if status in (401,403):
+            if not hasattr(provider,"_v4_member_denied"): provider._v4_member_denied=set()
+            provider._v4_member_denied.add(namespace)
+        raise ValueError(";".join(errors+[str(exc)])) from exc
+
 
 def stock_history(bs,code,days):
     full=stock_code(code)
@@ -308,7 +343,7 @@ def enrich_v4(scored,boards,histories,market,day,provider,stock_budget=400,board
     out["member_error"]=""
     out["member_mapping_basis"]=""
     out["mainline_nature"]=out["index_behavior"].fillna("性质未确认")
-    if stock_budget<=0 or not selected: return out,summary
+    if stock_budget<=0: return out,summary
     deadline=time.monotonic()+time_budget
     membership_deadline=deadline-min(60,max(0,time_budget/4))
     maps={}; cache={}; attempted=set()
@@ -333,6 +368,8 @@ def enrich_v4(scored,boards,histories,market,day,provider,stock_budget=400,board
     login=bs.login()
     if login.error_code!="0":
         out.loc[list(maps),"member_error"]="BaoStock登录失败: "+str(login.error_msg)
+        out["market_breadth_basis"]="BaoStock登录失败/市场广度缺失"
+        if not summary.empty: summary.loc[summary["date"].eq(pd.Timestamp(day).date().isoformat()),"market_breadth_basis"]="BaoStock登录失败/市场广度缺失"
         return out,summary
     days=sessions_to(day,10)
     try:

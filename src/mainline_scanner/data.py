@@ -233,12 +233,18 @@ class EastmoneyAkshareProvider:
                 for name, code in catalog.items()]
         return pd.DataFrame(rows).drop_duplicates("板块代码").reset_index(drop=True)
 
+    @staticmethod
+    def _actual_end(raw):
+        col=_find_col(raw.columns,"日期","date")
+        dates=_parse_market_dates(raw[col]).dropna() if col else pd.Series(dtype="datetime64[ns]")
+        return str(dates.max().date()) if not dates.empty else "无有效日期"
+
     def _ths_history(self, kind: str, name: str, start: str, end: str) -> pd.DataFrame:
         """Use the direct endpoint first, then the maintained AKShare adapter."""
         try:
             result=self._ths_history_direct(kind,name,start,end)
             if not self._raw_has_expected_session(result,end):
-                raise ValueError("同花顺直连缺少预期收盘交易日")
+                raise ValueError(f"同花顺直连缺少预期收盘交易日，实际截止={self._actual_end(result)}，预期={end}")
             return result
         except LookupError:
             raise  # never guess a different concept by fuzzy matching
@@ -252,7 +258,7 @@ class EastmoneyAkshareProvider:
                 fn=self.ak.stock_board_concept_index_ths if kind=="concept" else self.ak.stock_board_industry_index_ths
                 result=fn(symbol=exact,start_date=start,end_date=end).copy()
                 if not self._raw_has_expected_session(result,end):
-                    raise ValueError("AKShare同花顺缺少预期收盘交易日")
+                    raise ValueError(f"AKShare同花顺缺少预期收盘交易日，实际截止={self._actual_end(result)}，预期={end}")
                 result["数据源"]="同花顺"
                 result["行情获取路径"]="AKShare同花顺指数接口"
                 LOG.info("%s 同花顺直连失败，AKShare指数接口成功",name)
@@ -559,7 +565,7 @@ class EastmoneyAkshareProvider:
                             raw = pd.DataFrame()
                     if raw.empty:
                         raise RuntimeError(
-                            f"东方财富失败: {eastmoney_error or '端点探测已判定不可用'}; "
+                            f"东方财富失败: {eastmoney_error or ('同花顺目录/不使用错误代码' if ths_only else '端点探测已判定不可用')}; "
                             f"同花顺失败: {ths_error}; 申万失败: {sw_error}; "
                             f"BaoStock失败: {baostock_error}"
                         ) from ths_error

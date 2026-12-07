@@ -160,14 +160,17 @@ def validate_structure(summary,benchmark,horizon=5):
             if len(future)!=horizon or future.isna().any() or not np.isfinite(px.iloc[i]) or not np.isfinite(vol.iloc[i]) or vol.iloc[i]<=0: continue
             old=row.get("narrowing_watch")
             collapse=row.get("collapse_watch")
+            onset=row.get("collapse_onset")
+            narrow_onset=row.get("narrowing_onset")
             if pd.isna(old) or pd.isna(collapse): continue
             # Compare on identical eligible days. A future closing decline of two
             # preceding daily standard deviations is independent of board labels.
             event=float(future.min()/px.iloc[i]-1)<=-PARAMS["forward_sigma"]*float(vol.iloc[i])
-            samples.append((event,bool(old),bool(old or collapse or row["broad_weakness_watch"]),bool(old or collapse),True))
-        for label,col in (("原收窄",1),("收窄+瓦解+广泛弱势",2),("收窄+瓦解（不含持续弱势）",3),("每日预警基准",4)):
-            n=len(samples); events=sum(x[0] for x in samples); alerts=sum(x[col] for x in samples)
-            tp=sum(x[0] and x[col] for x in samples)
+            samples.append((event,bool(old),bool(old or collapse or row["broad_weakness_watch"]),bool(old or collapse),True,None if pd.isna(onset) or pd.isna(narrow_onset) else bool(onset or narrow_onset)))
+        for label,col in (("原收窄",1),("收窄+瓦解+广泛弱势",2),("收窄+瓦解（不含持续弱势）",3),("每日预警基准",4),("收窄/瓦解首次触发",5)):
+            eligible=[x for x in samples if x[col] is not None]
+            n=len(eligible); events=sum(x[0] for x in eligible); alerts=sum(x[col] for x in eligible)
+            tp=sum(x[0] and x[col] for x in eligible)
             result.append({"kind":kind,"model":label,"eligible_days":n,"risk_days":events,
                            "alert_days":alerts,"correct_alert_days":tp,"false_alert_days":alerts-tp,
                            "precision":tp/alerts if alerts else None,"recall":tp/events if events else None,
@@ -419,7 +422,7 @@ def enrich_v4(scored,boards,histories,market,day,provider,stock_budget=400,board
     out["mainline_nature"]=out["index_behavior"].fillna("性质未确认")
     if stock_budget<=0: return out,summary
     deadline=time.monotonic()+time_budget
-    membership_deadline=deadline-min(60,max(0,time_budget/4))
+    membership_deadline=deadline-min(120,max(0,time_budget/2))
     maps={}; cache={}; attempted=set()
     for idx in selected:
         if time.monotonic()>=membership_deadline:
@@ -452,7 +455,7 @@ def enrich_v4(scored,boards,histories,market,day,provider,stock_budget=400,board
         if not market.empty and {"date","market_breadth","price_coverage"}.issubset(market):
             row=market.loc[pd.to_datetime(market["date"]).dt.normalize().eq(pd.Timestamp(day).normalize())]
             if len(row)==1 and float(row["price_coverage"].iloc[0])>=.9 and 0<=float(row["market_breadth"].iloc[0])<=1:
-                breadth=float(row["market_breadth"].iloc[0]); sample_info={"market_breadth_basis":"外部全市场文件/覆盖率>=90%"}
+                breadth=float(row["market_breadth"].iloc[0]); sample_info={"market_breadth_basis":"外部全市场文件/覆盖率>=90%","market_breadth_value":breadth,"market_breadth_coverage":float(row["price_coverage"].iloc[0])}
         if not np.isfinite(breadth):
             try:
                 sample_info,sample_cache=sample_market_breadth(bs,day,days,min(deadline,time.monotonic()+(120 if maps else 180)),licensed=getattr(provider,"licensed_ths",None))

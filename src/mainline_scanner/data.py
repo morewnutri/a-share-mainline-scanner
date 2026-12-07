@@ -14,6 +14,7 @@ from typing import Iterable
 import pandas as pd
 import requests
 from .trading_calendar import expected_close_session
+from .licensed_data import LicensedTHS
 from tenacity import retry, stop_after_attempt, wait_exponential
 from tqdm import tqdm
 
@@ -85,6 +86,7 @@ class EastmoneyAkshareProvider:
         self._sw_map: dict[str, str] = {}
         self._sw_history_lock = threading.Lock()
         self._baostock_provider = None
+        self.licensed_ths = LicensedTHS()
 
     def _fresh(self, path: Path, ttl: timedelta | None = None) -> bool:
         if self.refresh or not path.exists():
@@ -573,7 +575,17 @@ class EastmoneyAkshareProvider:
                 except Exception as ths_error:
                     raw = pd.DataFrame()
                     sw_error: Exception | str = "仅行业板块适用"
-                    if kind == "industry":
+                    licensed_error = "未配置授权数据"
+                    licensed = getattr(self,"licensed_ths",None)
+                    if licensed is not None and licensed.enabled and ths_only:
+                        try:
+                            raw=licensed.history(kind,name,start,end,index_code=code if kind=="industry" else None)
+                            if not self._raw_has_expected_session(raw,end):
+                                raise ValueError(f"授权数据截止={self._actual_end(raw)}，预期={end}")
+                        except Exception as exc:
+                            licensed_error=str(exc)
+                            raw=pd.DataFrame()
+                    if raw.empty and kind == "industry":
                         try:
                             raw = self._sw_history(name, start, end)
                             if not self._raw_has_expected_session(raw, end):
@@ -594,7 +606,7 @@ class EastmoneyAkshareProvider:
                         raise RuntimeError(
                             f"东方财富失败: {eastmoney_error or ('同花顺目录/不使用错误代码' if ths_only else '端点探测已判定不可用')}; "
                             f"同花顺失败: {ths_error}; 申万失败: {sw_error}; "
-                            f"BaoStock失败: {baostock_error}"
+                            f"BaoStock失败: {baostock_error}; 授权数据: {licensed_error}"
                         ) from ths_error
             self._write_history_cache(raw, path, start, end)
         if raw.empty:

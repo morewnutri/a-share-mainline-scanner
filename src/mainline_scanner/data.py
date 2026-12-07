@@ -163,6 +163,8 @@ class EastmoneyAkshareProvider:
                 columns = ["日期", "开盘", "收盘", "最高", "最低", "成交量", "成交额", "振幅", "涨跌幅", "涨跌额", "换手率"]
                 result = pd.DataFrame([line.split(",") for line in lines], columns=columns)
                 result["数据源"] = "东方财富"
+                if not self._raw_has_expected_session(result,end):
+                    raise ValueError("此域名没有预期收盘日，继续尝试其他域名")
                 return result
             except Exception as exc:
                 last_error = exc
@@ -186,20 +188,20 @@ class EastmoneyAkshareProvider:
             from bs4 import BeautifulSoup
 
             headers = {"User-Agent": "Mozilla/5.0", "Referer": "https://q.10jqka.com.cn/"}
-            url = "https://q.10jqka.com.cn/thshy/" if kind == "industry" else "https://q.10jqka.com.cn/gn/detail/code/307822/"
+            url = "https://q.10jqka.com.cn/thshy/" if kind == "industry" else "https://q.10jqka.com.cn/gn/"
             mapping: dict[str, str] = {}
             try:
                 response = requests.get(url, headers=headers, timeout=20)
                 response.raise_for_status()
                 soup = BeautifulSoup(response.text, features="lxml")
-                container = soup.find("div", attrs={"class": "cate_inner"})
+                containers = soup.find_all("div", attrs={"class": "cate_inner"})
             except Exception as exc:
                 LOG.warning("同花顺网页目录失败，继续尝试独立目录接口: %s", exc)
-                container = None
-            if container is not None:
+                containers = []
+            for container in containers:
                 for item in container.find_all("a"):
                     href = item.get("href", "")
-                    match = re.search(r"/code/(\d+)/", href)
+                    match = re.search(r"/code/(\d+)(?:/|$)", href)
                     if match and item.get_text(strip=True):
                         mapping[item.get_text(strip=True)] = match.group(1)
             if kind == "concept" or not mapping:
@@ -232,7 +234,34 @@ class EastmoneyAkshareProvider:
         return pd.DataFrame(rows).drop_duplicates("板块代码").reset_index(drop=True)
 
     def _ths_history(self, kind: str, name: str, start: str, end: str) -> pd.DataFrame:
-        """同花顺板块指数日线备用源。"""
+        """Use the direct endpoint first, then the maintained AKShare adapter."""
+        try:
+            result=self._ths_history_direct(kind,name,start,end)
+            if not self._raw_has_expected_session(result,end):
+                raise ValueError("同花顺直连缺少预期收盘交易日")
+            return result
+        except LookupError:
+            raise  # never guess a different concept by fuzzy matching
+        except Exception as direct_error:
+            catalog=self._ths_catalogs.get(kind,{})
+            names=[n for n in catalog if self._normalize_board_name(n)==self._normalize_board_name(name)]
+            exact=name if name in catalog else (names[0] if len(names)==1 else None)
+            if exact is None:
+                raise RuntimeError(f"同花顺直连失败且无唯一目录名称: {direct_error}") from direct_error
+            try:
+                fn=self.ak.stock_board_concept_index_ths if kind=="concept" else self.ak.stock_board_industry_index_ths
+                result=fn(symbol=exact,start_date=start,end_date=end).copy()
+                if not self._raw_has_expected_session(result,end):
+                    raise ValueError("AKShare同花顺缺少预期收盘交易日")
+                result["数据源"]="同花顺"
+                result["行情获取路径"]="AKShare同花顺指数接口"
+                LOG.info("%s 同花顺直连失败，AKShare指数接口成功",name)
+                return result
+            except Exception as adapter_error:
+                raise RuntimeError(f"同花顺直连失败: {direct_error}; AKShare同花顺失败: {adapter_error}") from adapter_error
+
+    def _ths_history_direct(self, kind: str, name: str, start: str, end: str) -> pd.DataFrame:
+        """同花顺板块指数日线直连。"""
         from bs4 import BeautifulSoup
 
         mapping = self._load_ths_map(kind)
@@ -248,8 +277,9 @@ class EastmoneyAkshareProvider:
             detail = requests.get(detail_url, headers=headers, timeout=20)
             detail.raise_for_status()
             node = BeautifulSoup(detail.text, features="lxml").find("input", attrs={"id": "clid"})
-            if node is not None and node.get("value"):
-                inner_code = str(node["value"])
+            if node is None or not str(node.get("value","")).isdigit():
+                raise ValueError(f"同花顺概念网页未返回可信指数代码: {name}/{outer_code}")
+            inner_code = str(node["value"])
 
         rows: list[list[str]] = []
         for year in range(int(start[:4]), int(end[:4]) + 1):
@@ -272,6 +302,9 @@ class EastmoneyAkshareProvider:
         begin, finish = pd.to_datetime(start), pd.to_datetime(end)
         result = result.loc[dates.between(begin, finish)].copy()
         result["数据源"] = "同花顺"
+        result["行情获取路径"]="同花顺日线直连"
+        result["供应商目录代码"]=outer_code
+        result["供应商指数代码"]=inner_code
         return result.reset_index(drop=True)
 
     @staticmethod

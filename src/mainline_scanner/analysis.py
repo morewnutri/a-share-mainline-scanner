@@ -312,6 +312,7 @@ def daily_ignition(group):
     current=col("ret_5d")
     paired=prior.notna() & current.notna()
     x["rs_accel_3d"]=((current-current[paired].median())-(prior-prior[paired].median())).where(paired) if paired.sum()>=3 else np.nan
+    x["prior_ret5_rank"]=prior.where(paired).rank(pct=True) if paired.sum()>=3 else np.nan
     x["downside_resilience"]=col("drawdown_10d")
     x["contraction_signal"]=-col("volatility_ratio_5_20")
     # Flat/identical values are neutral; <3 valid peers is missing, not a top rank.
@@ -351,7 +352,7 @@ def classify_pullback(x):
     def c(k):
         return pd.to_numeric(x.get(k,pd.Series(np.nan,index=x.index)),errors="coerce")
     weakening=(c("slope_3d")<0)&(c("acceleration")<0)
-    prior_leader=(c("ret_5d_prior_3d")>0)&(c("ret_10d_prior_3d")>0)&(c("mainline_score")>=60)
+    prior_leader=(c("ret_5d_prior_3d")>0)&(c("ret_10d_prior_3d")>0)&(c("prior_ret5_rank")>=.7)
     valid=(c("prior_support10")>0)&(c("prior_ma20")>0)&(c("prior_vol20_pct")>0)&c("last_close").notna()&c("rs_accel_3d").notna()
     support_break=(c("last_close")<c("prior_support10"))&(c("last_close")<c("prior_ma20"))
     relative_loss=(c("rs_accel_3d")<0)&(c("rs_5d")<0)
@@ -368,6 +369,10 @@ def classify_pullback(x):
     x.loc[review,"lifecycle"]="Divergence"
     x.loc[orderly,"lifecycle"]="Pullback"
     x.loc[confirmed,"lifecycle"]="Decay"
+    if "status" in x:
+        x.loc[review,"status"]="分歧观察"
+        x.loc[orderly,"status"]="趋势内调整"
+        x.loc[confirmed,"status"]="退潮确认"
     return x
 
 
@@ -410,7 +415,7 @@ def score_boards(metrics: pd.DataFrame) -> pd.DataFrame:
     }
     config_hash = hashlib.sha256(repr((main_groups, candidate_weights, ignition_weights,
                                        MARKET_CONFIRMATION_WEIGHTS, EXHAUSTION_WEIGHTS,
-                                       DAILY_IGNITION_WEIGHTS, IGNITION_THRESHOLDS, .65, .45, 80, 72, "same-source-v3")).encode()).hexdigest()[:16]
+                                       DAILY_IGNITION_WEIGHTS, IGNITION_THRESHOLDS, .65, .45, 80, 72, "same-source-v4.1")).encode()).hexdigest()[:16]
     for _, g in metrics.groupby(["kind", "history_source"], sort=False):
         x = g.copy()
         x["comparison_peer_count"] = len(x)

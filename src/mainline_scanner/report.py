@@ -188,7 +188,7 @@ def write_outputs(
             order = order[order["miss_diagnosis"].astype(str).ne("")]
         elif title == "主线切换":
             order = order[order["switch_score"].notna()]
-        radar_tables[title] = order[[c for c in ["kind", "code", "name", *columns] if c in order]]
+        radar_tables[title] = order[[c for c in list(dict.fromkeys(["kind", "code", "name", sort_col, *columns])) if c in order]]
         radar_tables[title].to_csv(output_dir / f"{title}.csv", index=False, encoding="utf-8-sig")
     scored.to_csv(full_csv, index=False, encoding="utf-8-sig")
     if "limit_up_surge" in scored:
@@ -332,7 +332,7 @@ def write_outputs(
         for title, table in radar_tables.items()
     )
     html_path.write_text(f"""<!doctype html><meta charset='utf-8'><title>A股主线雷达</title>
-<style>body{{font-family:'Microsoft YaHei',sans-serif;max-width:1500px;margin:auto;padding:24px;background:#f7f8fa}}img{{max-width:100%;background:white}}table{{border-collapse:collapse;background:white;font-size:12px}}th,td{{padding:6px 8px;border:1px solid #ddd;white-space:nowrap}}th{{position:sticky;top:0;background:#263238;color:white}}h1{{color:#263238}}</style>
+<style>body{{font-family:'Microsoft YaHei',sans-serif;max-width:1500px;margin:auto;padding:24px;background:#f7f8fa;color:#172033;color-scheme:light}}img{{max-width:100%;background:white}}table{{border-collapse:collapse;background:white;color:#172033;font-size:12px}}th,td{{padding:6px 8px;border:1px solid #ddd;white-space:nowrap;color:#172033}}tbody tr:nth-child(even) td{{background:#f0f4f8}}th{{position:sticky;top:0;background:#263238;color:white}}h1{{color:#263238}}</style>
 <h1>A股板块主线雷达</h1><p>数据截止 {as_of}；共 {len(scored)} 个有效板块。</p>
 <img src='{html.escape(dashboard.name)}'><img src='{html.escape(sideways_chart.name)}'><img src='{html.escape(trends.name)}'>{radar_html}<h2>完整评分（前100）</h2>{table_html}
 """, encoding="utf-8")

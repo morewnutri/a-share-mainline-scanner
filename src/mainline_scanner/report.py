@@ -197,7 +197,7 @@ def write_outputs(
         )
         surge[["kind", "code", "name", "as_of", "limit_up_previous_date",
                "limit_up_today", "limit_up_previous", "limit_up_increase",
-               "limit_up_ratio", "limit_up_density_today", "limit_up_density_previous", "limit_up_density_change_pp", "limit_up_member_count", "limit_up_status", "limit_up_membership_date"]].to_csv(
+               "limit_up_ratio", "limit_up_density_today", "limit_up_density_previous", "limit_up_density_change_pp", "limit_up_member_count", "limit_up_status", "limit_up_membership_date", "limit_up_pool_source", "limit_up_membership_source"]].to_csv(
             surge_csv, index=False, encoding="utf-8-sig",
         )
     sideways = scored[scored.get("sideways_seed_status", pd.Series("", index=scored.index)).isin(["横盘火种", "横盘观察"])].sort_values("sideways_seed_score", ascending=False)
@@ -284,7 +284,7 @@ def write_outputs(
     report = f"""# A股量化主线扫描报告
 
 实际行情截止：{as_of}
-模型版本：quant-v3-research
+模型版本：quant-v4.1-research
 运行模式：{'当日收盘' if run_mode == 'close' else '休市/盘中复查，未生成新交易日收盘快照'}
 覆盖：{len(scored)} 个有效板块（行业 + 概念）；抓取失败/数据不足：{len(failures)} 个。
 {coverage_text}

@@ -26,6 +26,31 @@ from .snapshot_store import SnapshotStore
 from .trading_calendar import expected_close_session
 
 DEFAULT_EXCLUDE = ""
+# Audit-only queries: never influence rankings, scoring, or trade permissions.
+FOCUS_QUERIES = {"华为昇腾/算力":["华为","昇腾","晟腾","算力"],"量子科技":["量子"],"网络安全":["网络安全","数据安全","信息安全","信创"],"鸿蒙":["鸿蒙"]}
+
+
+def build_focus_audit(audit, scored):
+    cols = ["kind","code","name","research_pool","lifecycle","mainline_score","ignition_score","exhaustion_score","ret_1d","ret_5d","ret_10d","rs_5d","amount_ratio_1_prior20","amount_ratio_5_prior20","mainline_blockers","ignition_blockers"]
+    base=audit[[c for c in ("kind","code","name","audit_status","history_source","history_rows","history_end","fetch_error","in_final_scoring") if c in audit]].copy()
+    fields=scored[[c for c in cols if c in scored]].drop(columns="name",errors="ignore")
+    base=base.merge(fields,on=["kind","code"],how="left",validate="one_to_one") if not base.duplicated(["kind","code"]).any() else base.merge(fields,on=["kind","code"],how="left")
+    groups=[]
+    for label,terms in FOCUS_QUERIES.items():
+        match=base["name"].astype(str).str.contains("|".join(re.escape(t) for t in terms),case=False,regex=True,na=False)
+        selected=base.loc[match].copy()
+        if selected.empty:
+            selected=pd.DataFrame([{"name":"未发现目录关键词匹配","audit_status":"目录未命中；不能判定不存在"}])
+        selected.insert(0,"关注主题",label)
+        groups.append(selected)
+    return pd.concat(groups,ignore_index=True)
+
+
+def current_strength_table(scored):
+    # Transparent descriptive view, not an alternative confirmation rule.
+    cols=["kind","code","name","history_source","as_of","ret_1d","ret_5d","ret_10d","rs_5d","mainline_score","ignition_score","exhaustion_score","lifecycle","research_pool","mainline_blockers","amount_ratio_1_prior20","amount_ratio_5_prior20"]
+    return scored[[c for c in cols if c in scored]].sort_values(["ret_5d","ret_10d"],ascending=False,na_position="last")
+
 
 
 def parser() -> argparse.ArgumentParser:
@@ -158,6 +183,9 @@ def run(args: argparse.Namespace) -> dict[str, Path]:
     audit, audit_summary = build_completeness_audit(
         source_boards, boards, fetched.histories, fetched.failures, pd.DataFrame(), scored,
     )
+    args.output_dir.mkdir(parents=True,exist_ok=True)
+    build_focus_audit(audit,scored).to_csv(args.output_dir/"关注主题覆盖审计.csv",index=False,encoding="utf-8-sig")
+    current_strength_table(scored).to_csv(args.output_dir/"板块实际强势排名.csv",index=False,encoding="utf-8-sig")
     paths = write_outputs(
         scored, fetched.histories, failures, args.output_dir, audit, audit_summary, market,
     )
@@ -174,7 +202,7 @@ def run(args: argparse.Namespace) -> dict[str, Path]:
         except Exception as exc:
             logging.exception("历史回放失败；当日扫描仍保留，不能声称通过历史验证")
             (args.output_dir/"历史回放错误.txt").write_text(str(exc),encoding="utf-8")
-    pool_cols=[c for c in ("kind","code","name","research_pool","lifecycle","mainline_score","ignition_score","exhaustion_score","exhaustion_coverage","risk_alert","research_permission") if c in scored]
+    pool_cols=[c for c in ("kind","code","name","research_pool","lifecycle","mainline_score","ignition_score","exhaustion_score","exhaustion_coverage","risk_alert","ret_5d","ret_10d","mainline_blockers","research_permission") if c in scored]
     scored[pool_cols].sort_values(["research_pool","ignition_score"],ascending=[True,False]).to_csv(args.output_dir/"研究候选池.csv",index=False,encoding="utf-8-sig")
     try:
         clusters,pairs=build_theme_clusters(scored,fetched.histories,args.cache_dir,captured_at)
@@ -188,7 +216,7 @@ def run(args: argparse.Namespace) -> dict[str, Path]:
     pd.DataFrame([{"因子":k,"权重":v} for k,v in EXHAUSTION_WEIGHTS.items()]).to_csv(args.output_dir/"退潮风险权重.csv",index=False,encoding="utf-8-sig")
     from .analysis import _weighted_score, _grouped_score, _rank01, _return, _log_slope
     from .quant_scores import _combine
-    functions=(_return,_log_slope,calculate_board_metrics,_rank01,_weighted_score,_grouped_score,daily_ignition,score_boards,enrich_market_history,_combine,add_quant_radar,add_switch_signals,replay_rotation_daily,build_theme_clusters)
+    functions=(_return,_log_slope,calculate_board_metrics,_rank01,_weighted_score,_grouped_score,daily_ignition,score_boards,enrich_market_history,_combine,add_quant_radar,add_switch_signals,replay_rotation_daily,build_theme_clusters,build_focus_audit,current_strength_table)
     (args.output_dir/"实际计算函数.txt").write_text("\n\n".join(inspect.getsource(fn) for fn in functions),encoding="utf-8")
     audit_cols=[c for c in scored if c in ("kind","code","name","lifecycle","research_pool","risk_alert","ignition_score","legacy_ignition_score","ignition_coverage","ignition_seed_gate","ignition_gate","ignition_absolute_gate","ignition_activity_gate","ignition_blockers","mainline_score","mainline_blockers","exhaustion_score","ret_5d","rs_5d","rs_accel_3d","historical_rank_change_3d","amount_ratio_1_prior20","amount_ratio_5_prior20","breakout_prior20_pct","drawdown_10d","price_efficiency_5d","switch_from","switch_reason","benchmark_source","scan_mode") or (c.startswith("ignition_") and c.endswith("_contribution"))]
     scored[audit_cols].sort_values("ignition_score",ascending=False).to_csv(args.output_dir/"新主线决策明细.csv",index=False,encoding="utf-8-sig")

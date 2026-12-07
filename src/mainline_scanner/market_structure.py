@@ -253,7 +253,7 @@ def membership(provider,row,deadline=None):
     licensed=getattr(provider,"licensed_ths",None)
     if namespace=="同花顺" and licensed is not None and licensed.enabled:
         try:
-            result=licensed.members(row["kind"],row["name"],index_code=row["code"] if row["kind"]=="industry" else None)
+            result=licensed.members(row["kind"],row["name"],index_code=getattr(provider,"_ths_index_ids",{}).get((str(row["kind"]),str(row["name"])),row["code"] if row["kind"]=="industry" else None))
             cache[key]=result
             return result
         except Exception as exc:

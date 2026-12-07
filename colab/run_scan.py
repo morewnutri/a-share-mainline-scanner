@@ -68,7 +68,7 @@ def compact_report(scored,root,font,display,Markdown,Image):
         except pd.errors.EmptyDataError: return pd.DataFrame()
     names={"industry":"行业汇总","concept":"概念汇总"}
     states={"Mainline":"当前主线","Diffusion":"扩散观察","Pullback":"回撤整理","Divergence":"分歧","Decay":"确认退潮","Crowded":"拥挤","Seed":"潜伏","Ignition":"启动","Dormant":"普通"}
-    labels={"kind":"类别","name":"板块","research_pool":"研究阶段","lifecycle":"生命周期","mainline_score":"主线分","ignition_score":"火种分","exhaustion_score":"退潮分","ret_1d":"当日%","ret_5d":"5日%","ret_10d":"10日%","rs_market_5d":"5日基准超额pp","persistence_state":"延续观察","burst_date":"近期启动日","burst_age":"启动后交易日","burst_return_pct":"启动日涨幅%","burst_amount_ratio":"启动日成交倍数","follow_excess_pp":"启动后超额pp","follow_excess_days":"后续跑赢日数","burst_gain_retained":"启动涨幅保留倍数","post_peak_drawdown_pct":"启动后回撤%","excess_days5":"近5日跑赢天数","member_type":"成分证据","member_error":"核查失败原因","member_coverage":"成分覆盖率","mainline_nature":"性质","pullback_evidence":"分歧/退潮依据","prior_ret5_rank":"前期强度分位"}
+    labels={"kind":"类别","name":"板块","research_pool":"研究阶段","lifecycle":"生命周期","mainline_score":"主线分","ignition_score":"火种分","exhaustion_score":"退潮分","ret_1d":"当日%","ret_5d":"5日%","ret_10d":"10日%","rs_market_5d":"5日基准超额pp","persistence_state":"延续观察","burst_date":"近期启动日","burst_age":"启动后交易日","burst_return_pct":"启动日涨幅%","burst_amount_ratio":"启动日成交倍数","follow_absolute_pct":"启动后收益%","follow_excess_pp":"启动后超额pp","follow_excess_days":"后续跑赢日数","burst_gain_retained":"启动涨幅保留倍数","post_peak_drawdown_pct":"启动后回撤%","excess_days5":"近5日跑赢天数","member_type":"成分证据","member_error":"核查失败原因","member_coverage":"成分覆盖率","mainline_nature":"性质","pullback_evidence":"分歧/退潮依据","prior_ret5_rank":"前期强度分位"}
     def table(d,cols,limit=None):
         if d.empty: md("本次无符合条件的有效记录。"); return
         v=d.reindex(columns=cols).copy()
@@ -123,7 +123,7 @@ def compact_report(scored,root,font,display,Markdown,Image):
     main=pd.concat(parts)
     table(main,["kind","name","research_pool","ret_1d","ret_5d","ret_10d","rs_market_5d","mainline_score","exhaustion_score","persistence_state","mainline_nature"])
     md("## 3. 新启动方向：持续性观察")
-    md("- 近期启动＝最近10日内，正收益且跑赢基准、涨幅≥此前20日日收益标准差的1.5倍，前三日无同类脉冲。\\n- 启动日不判断持续性；后续至少2日，保留启动涨幅≥50%、累计跑赢基准且至少半数交易日跑赢，标为延续证据较强；涨幅保留不足50%提示回吐。\\n- 火种沿用原评分；持续性标签不调整评分或代表预测概率。成交倍数为启动日相对前20日中位数；成分确认仍独立。")
+    md("- 近期启动＝最近10日内，正收益且跑赢基准、涨幅≥此前20日日收益标准差的1.5倍，前三日无同类脉冲。\\n- 启动日不判断持续性；后续至少2日，保留启动涨幅≥50%、累计绝对收益为正、跑赢基准且至少半数交易日跑赢，标为延续证据较强；未续涨但相对抗跌单列，涨幅保留不足50%提示回吐。\\n- 火种沿用原评分；持续性标签不调整评分或代表预测概率。成交倍数为启动日相对前20日中位数；成分确认仍独立。")
     pool=scored["research_pool"].isin(["新主线形成","潜伏观察"])
     age=pd.to_numeric(scored.get("burst_age",pd.Series(float("nan"),index=scored.index)),errors="coerce")
     # Include recent impulses outside old leader pools; even failed impulses remain visible.
@@ -131,7 +131,10 @@ def compact_report(scored,root,font,display,Markdown,Image):
     new=scored[eligible&(pool|pulse)].copy()
     new["_pulse"]=new["research_pool"].eq("新主线形成").astype(int)
     new=new.sort_values(["_pulse","ignition_score"],ascending=False)
-    table(new,["kind","name","research_pool","ignition_score","ret_5d","burst_date","burst_age","burst_return_pct","burst_amount_ratio","follow_excess_pp","follow_excess_days","burst_gain_retained","post_peak_drawdown_pct","persistence_state"],20)
+    # Reserve space for actual continuation and failed bursts, not only high ignition scores.
+    watch=new.get("persistence_state",pd.Series("",index=new.index))
+    top=pd.concat([new.head(10),new[watch.eq("延续证据较强")].head(5),new[watch.eq("回吐警惕")].head(5)]).drop_duplicates(["kind","code"])
+    table(top,["kind","name","research_pool","ignition_score","ret_5d","burst_date","burst_age","burst_return_pct","burst_amount_ratio","follow_absolute_pct","follow_excess_pp","follow_excess_days","burst_gain_retained","post_peak_drawdown_pct","persistence_state"],20)
     md("## 4. 成分核查明细")
     md("- 至少10只有效成分且覆盖≥80%；前5日选核心，后5日验证。全面扩散需要5日正收益成分≥60%；抱团需要核心超额≥3pp、核心收益差≥3pp及持续性≥60%。\\n- 未核查不是没有抱团。")
     if not audit.empty:

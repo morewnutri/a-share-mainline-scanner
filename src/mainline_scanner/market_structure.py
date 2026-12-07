@@ -578,6 +578,7 @@ def persistence_evidence(scored,histories,market,day):
         t=events.index[events][0]; i=days.get_loc(t); age=len(days)-1-i
         base=p.iloc[i-1]; peak=p.iloc[i:].max()
         gain=(p.iloc[-1]-base)/(p.iloc[i]-base)
+        follow_absolute=float((p.iloc[-1]/p.iloc[i]-1)*100) if age else np.nan
         follow=(p.iloc[-1]/p.iloc[i]-benchmark.iloc[-1]/benchmark.iloc[i])*100 if age else np.nan
         follow_days=int((excess.iloc[i+1:]>0).sum()) if age else 0
         activity=np.nan
@@ -588,10 +589,10 @@ def persistence_evidence(scored,histories,market,day):
                 activity=float(a.iloc[i]/prev.median())
         state="启动当日/待验证" if age==0 else "回吐警惕" if gain<PERSISTENCE_PARAMS["gain_retained_min"] else "延续待验证"
         if age>=PERSISTENCE_PARAMS["min_followup_sessions"] and gain>=PERSISTENCE_PARAMS["gain_retained_min"] and follow>0 and follow_days>=int(np.ceil(age/2)):
-            state="延续证据较强"
+            state="延续证据较强" if follow_absolute>0 else "相对抗跌/尚未续涨"
         z.update(persistence_state=state,burst_date=t.date().isoformat(),burst_age=age,
                  burst_return_pct=float(ret.loc[t]),burst_amount_ratio=activity,
-                 follow_excess_pp=follow,follow_excess_days=follow_days,
+                 follow_absolute_pct=follow_absolute,follow_excess_pp=follow,follow_excess_days=follow_days,
                  burst_gain_retained=float(gain),post_peak_drawdown_pct=float((p.iloc[-1]/peak-1)*100))
     if not records: return out
     return out.merge(pd.DataFrame(records),on=["kind","code"],how="left",validate="one_to_one")

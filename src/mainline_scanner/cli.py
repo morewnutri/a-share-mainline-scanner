@@ -199,6 +199,14 @@ def run(args: argparse.Namespace) -> dict[str, Path]:
         logging.exception("V4结构分析失败；V3评分保留，不发布结构反馈")
         (args.output_dir/"V4结构错误.txt").write_text(str(exc),encoding="utf-8")
     scored = v4.apply_coverage_scope(scored,boards)
+    # Dated index-only persistence diagnostics; never changes existing scores or pools.
+    try:
+        scored=v4.persistence_evidence(scored,fetched.histories,market,market_as_of)
+    except Exception as exc:
+        logging.exception("持续性观察失败，不影响原始评分")
+        scored["persistence_state"]="计算失败/见日志"
+    persistence_cols=["kind","code","name","research_pool","lifecycle","category_rank_eligible","ret_1d","ret_5d","ret_10d","rs_market_5d","mainline_score","ignition_score","exhaustion_score","persistence_state","burst_date","burst_age","burst_return_pct","burst_amount_ratio","follow_excess_pp","follow_excess_days","burst_gain_retained","post_peak_drawdown_pct","excess_days5","positive_days5"]
+    scored.reindex(columns=persistence_cols).to_csv(args.output_dir/"启动持续性观察.csv",index=False,encoding="utf-8-sig")
     scored = enrich_limit_up_surge(scored, provider, captured_at,
                                    args.limit_up_min_today, args.limit_up_min_increase,
                                    args.limit_up_min_ratio, args.workers)

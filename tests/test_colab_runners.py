@@ -33,3 +33,28 @@ def test_colab_valuation_uses_scan_output():
     valuation = (ROOT / "colab" / "run_valuation.py").read_text(encoding="utf-8")
     assert "/content/a-share-mainline-results/板块完整评分.csv" in valuation
     assert "--mainline-csv" in valuation
+
+
+def test_readable_table_has_explicit_colors_and_escaped_cells():
+    import runpy
+    import pandas as pd
+    ns=runpy.run_path(str(ROOT/"colab"/"run_scan.py"))
+    result=ns["readable_table"](pd.DataFrame({"name":["<测试>"],"mainline_score":[81.123456]}))
+    assert "#24364b" in result and "#172033" in result and "#ffffff" in result
+    assert "板块名称" in result and "主线分" in result
+    assert "&lt;测试&gt;" in result and "81.123" in result
+
+
+def test_focus_audit_preserves_failed_board_without_promoting_it():
+    import pandas as pd
+    from mainline_scanner.cli import build_focus_audit
+    audit=pd.DataFrame({"kind":["concept","concept"],"code":["A","B"],
+                        "name":["华为昇腾","量子科技"],"audit_status":["日线抓取失败","代理数据"],
+                        "in_final_scoring":[False,True],"fetch_error":["network",""]})
+    scored=pd.DataFrame({"kind":["concept"],"code":["B"],"name":["量子科技"],
+                         "lifecycle":["Mainline"],"mainline_score":[81.]})
+    out=build_focus_audit(audit,scored)
+    failed=out.loc[out["name"].eq("华为昇腾")].iloc[0]
+    assert pd.isna(failed["mainline_score"]) and not bool(failed["in_final_scoring"])
+    assert out.loc[out["name"].eq("量子科技"),"mainline_score"].iloc[0]==81
+    assert out["audit_status"].str.contains("目录未命中",na=False).any()

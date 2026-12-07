@@ -204,12 +204,13 @@ class EastmoneyAkshareProvider:
                     match = re.search(r"/code/(\d+)(?:/|$)", href)
                     if match and item.get_text(strip=True):
                         mapping[item.get_text(strip=True)] = match.group(1)
-            if kind == "concept" or not mapping:
+            if kind in ("concept","industry"):
                 try:
                     fn = self.ak.stock_board_concept_name_ths if kind == "concept" else self.ak.stock_board_industry_name_ths
                     extra = fn()
                     if {"name", "code"}.issubset(extra.columns):
-                        mapping.update(dict(zip(extra["name"].astype(str), extra["code"].astype(str))))
+                        for n,c in zip(extra["name"].astype(str),extra["code"].astype(str)):
+                            mapping.setdefault(n,c)
                 except Exception as exc:
                     LOG.warning("同花顺新增概念目录补充失败，使用静态目录: %s", exc)
             if not mapping:
@@ -301,14 +302,40 @@ class EastmoneyAkshareProvider:
                 values = line.split(",")
                 if len(values) >= 7:
                     rows.append(values[:7])
-        if not rows:
+        columns=["日期","开盘","最高","最低","收盘","成交量","成交额"]
+        result=pd.DataFrame(rows,columns=columns)
+        route="同花顺年度日线"
+        if not self._raw_has_expected_session(result,end):
+            # Public recent-history endpoint, same verified index ID. Replace the entire
+            # series, never append a partial current bar to a different feed.
+            url=f"https://d.10jqka.com.cn/v4/line/bk_{inner_code}/01/last.js"
+            try:
+                response=requests.get(url,headers=headers,timeout=15)
+                response.raise_for_status()
+                body=response.text
+                payload=json.loads(body[body.find("{"):body.rfind("}")+1])
+                recent=[line.split(",")[:7] for line in str(payload.get("data","")).split(";") if len(line.split(","))>=7]
+                candidate=pd.DataFrame(recent,columns=columns)
+                dates=pd.to_datetime(candidate["日期"],format="%Y%m%d",errors="coerce")
+                candidate=candidate.loc[dates.between(pd.Timestamp(start),pd.Timestamp(end))].copy()
+                import exchange_calendars as xcals
+                cal=xcals.get_calendar("XSHG")
+                expected=cal.sessions_in_range(pd.Timestamp(start),pd.Timestamp(end))
+                expected=pd.DatetimeIndex(expected).tz_localize(None).normalize()
+                actual=pd.DatetimeIndex(pd.to_datetime(candidate["日期"],format="%Y%m%d",errors="coerce")).normalize()
+                if actual.duplicated().any() or not set(expected).issubset(set(actual)) or not self._raw_has_expected_session(candidate,end):
+                    raise ValueError("近期序列不完整或仍未更新")
+                result=candidate
+                route="同花顺近期完整日线"
+            except Exception as exc:
+                raise RuntimeError(f"年度日线截止={self._actual_end(result)}；近期完整日线失败: {exc}") from exc
+        if result.empty:
             raise RuntimeError(f"同花顺未返回日线: {name}")
-        result = pd.DataFrame(rows, columns=["日期", "开盘", "最高", "最低", "收盘", "成交量", "成交额"])
         dates = pd.to_datetime(result["日期"], format="%Y%m%d", errors="coerce")
         begin, finish = pd.to_datetime(start), pd.to_datetime(end)
         result = result.loc[dates.between(begin, finish)].copy()
         result["数据源"] = "同花顺"
-        result["行情获取路径"]="同花顺日线直连"
+        result["行情获取路径"]=route
         result["供应商目录代码"]=outer_code
         result["供应商指数代码"]=inner_code
         return result.reset_index(drop=True)

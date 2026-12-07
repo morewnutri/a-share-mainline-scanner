@@ -248,7 +248,8 @@ def member_structure(codes,histories,benchmark,day,market_breadth=None):
                   member_breadth_change_pp=(breadth-previous)*100,relative_breadth_1d=rel_breadth,
                   median_return5_pct=median,core_return5_pct=core_ret,core_premium_pp=core_ret-median,
                   core_excess5_pp=core_excess,core_persistence=persistence,core_amount_share_change=conc,
-                  strong_member_ratio=float((recent>=5).mean()),core_codes=",".join(core),core_signal=core_ok)
+                  strong_member_ratio=float((recent>=5).mean()),core_codes=",".join(core),core_signal=core_ok,
+                  member_narrowing_watch=bool((previous-breadth)*100>=PARAMS["narrowing_pp"] and core_ret>median))
     return result
 
 def sample_market_breadth(bs,day,days,deadline,size=80):
@@ -370,3 +371,20 @@ def enrich_v4(scored,boards,histories,market,day,provider,stock_budget=400,board
     finally:
         bs.logout()
     return out,summary
+
+
+def attach_member_summary(summary,scored,day):
+    """Candidate-only counts, never extrapolate to the market or treat overlapping themes as independent."""
+    out=summary.copy()
+    if out.empty: return out
+    for kind in ("industry","concept"):
+        g=scored.loc[scored["kind"].eq(kind)]
+        mask=out["date"].eq(pd.Timestamp(day).date().isoformat()) & out["kind"].eq(kind)
+        types=g.get("member_type",pd.Series("",index=g.index))
+        verified=types.isin(["全面扩散候选","核心抱团候选","未确认进攻性质"])
+        out.loc[mask,"member_verified_candidate_count"]=int(verified.sum())
+        out.loc[mask,"member_broad_candidate_count"]=int(types.eq("全面扩散候选").sum()) if verified.any() else np.nan
+        out.loc[mask,"member_core_candidate_count"]=int(types.eq("核心抱团候选").sum()) if verified.any() else np.nan
+        out.loc[mask,"member_narrowing_candidate_count"]=int(g.get("member_narrowing_watch",pd.Series(False,index=g.index)).eq(True).sum()) if verified.any() else np.nan
+        out.loc[mask,"member_summary_scope"]="有限候选/当前成分回溯，不是全市场比例"
+    return out

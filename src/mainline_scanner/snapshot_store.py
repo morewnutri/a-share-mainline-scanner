@@ -11,7 +11,7 @@ from .trading_calendar import is_market_session
 
 
 KEYS = ["kind", "code", "history_source"]
-MODEL_VERSION = "quant-v3-research"
+MODEL_VERSION = "quant-v4.1-research"
 
 
 @dataclass(frozen=True)

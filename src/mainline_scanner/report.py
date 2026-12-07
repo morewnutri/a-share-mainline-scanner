@@ -181,13 +181,13 @@ def write_outputs(
         if title == "市场确认主线":
             order = order[order["lifecycle"].eq("Mainline") & order.get("category_rank_eligible",pd.Series(True,index=order.index)).fillna(False)]
         elif title == "量化火种":
-            order = order[order["lifecycle"].isin(["Seed", "Ignition"])]
+            order = order[order["lifecycle"].isin(["Seed", "Ignition"]) & order.get("category_rank_eligible",pd.Series(True,index=order.index)).fillna(False)]
         elif title == "结构强势":
             order = order[order["structure_score"].notna()]
         elif title == "潜在漏检诊断":
             order = order[order["miss_diagnosis"].astype(str).ne("")]
         elif title == "主线切换":
-            order = order[order["switch_score"].notna()]
+            order = order[order["switch_score"].notna() & order.get("category_rank_eligible",pd.Series(True,index=order.index)).fillna(False)]
         radar_tables[title] = order[[c for c in list(dict.fromkeys(["kind", "code", "name", sort_col, *columns])) if c in order]]
         radar_tables[title].to_csv(output_dir / f"{title}.csv", index=False, encoding="utf-8-sig")
     scored.to_csv(full_csv, index=False, encoding="utf-8-sig")
@@ -284,7 +284,7 @@ def write_outputs(
     report = f"""# A股量化主线扫描报告
 
 实际行情截止：{as_of}
-模型版本：quant-v4.1-research
+评分模型：quant-v4.1-research；报告及数据质量控制 V4.2
 运行模式：{'当日收盘' if run_mode == 'close' else '休市/盘中复查，未生成新交易日收盘快照'}
 覆盖：{len(scored)} 个有效板块（行业 + 概念）；抓取失败/数据不足：{len(failures)} 个。
 {coverage_text}

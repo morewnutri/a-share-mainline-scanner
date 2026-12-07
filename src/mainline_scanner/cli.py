@@ -32,7 +32,7 @@ FOCUS_QUERIES = {"华为昇腾/算力":["华为","昇腾","晟腾","算力","东
 
 
 def build_focus_audit(audit, scored):
-    cols = ["kind","code","name","research_pool","lifecycle","legacy_lifecycle","pullback_evidence","prior_ret5_rank","lifecycle_support_break","lifecycle_relative_loss","lifecycle_displacement","mainline_nature","member_type","member_error","mainline_score","ignition_score","exhaustion_score","ret_1d","ret_5d","ret_10d","rs_5d","amount_ratio_1_prior20","amount_ratio_5_prior20","mainline_blockers","ignition_blockers"]
+    cols = ["kind","code","name","research_pool","category_coverage","ranking_scope","mainline_confirmation_scope","lifecycle","legacy_lifecycle","pullback_evidence","prior_ret5_rank","lifecycle_support_break","lifecycle_relative_loss","lifecycle_displacement","mainline_nature","member_type","member_error","mainline_score","ignition_score","exhaustion_score","ret_1d","ret_5d","ret_10d","rs_5d","rs_market_5d","amount_ratio_1_prior20","amount_ratio_5_prior20","mainline_blockers","ignition_blockers"]
     base=audit[[c for c in ("kind","code","name","catalog_source","audit_status","history_source","行情获取路径","供应商目录代码","供应商指数代码","history_rows","history_end","fetch_error","in_final_scoring") if c in audit]].copy()
     fields=scored[[c for c in cols if c in scored]].drop(columns="name",errors="ignore")
     base=base.merge(fields,on=["kind","code"],how="left",validate="one_to_one") if not base.duplicated(["kind","code"]).any() else base.merge(fields,on=["kind","code"],how="left")
@@ -49,7 +49,7 @@ def build_focus_audit(audit, scored):
 
 def current_strength_table(scored):
     # Transparent descriptive view, not an alternative confirmation rule.
-    cols=["kind","code","name","history_source","as_of","ret_1d","ret_5d","ret_10d","rs_5d","mainline_score","ignition_score","exhaustion_score","lifecycle","legacy_lifecycle","pullback_evidence","prior_ret5_rank","lifecycle_support_break","lifecycle_relative_loss","lifecycle_displacement","research_pool","mainline_nature","member_type","mainline_blockers","amount_ratio_1_prior20","amount_ratio_5_prior20"]
+    cols=["kind","code","name","history_source","as_of","ret_1d","ret_5d","ret_10d","rs_5d","rs_market_5d","mainline_score","ignition_score","exhaustion_score","lifecycle","legacy_lifecycle","pullback_evidence","prior_ret5_rank","lifecycle_support_break","lifecycle_relative_loss","lifecycle_displacement","research_pool","mainline_nature","member_type","mainline_blockers","amount_ratio_1_prior20","amount_ratio_5_prior20"]
     return scored[[c for c in cols if c in scored]].sort_values(["ret_5d","ret_10d"],ascending=False,na_position="last")
 
 
@@ -182,10 +182,10 @@ def run(args: argparse.Namespace) -> dict[str, Path]:
         scored,structure=v4.enrich_v4(scored,boards,fetched.histories,market,market_as_of,provider,
             stock_budget=args.v4_stock_budget,board_budget=args.v4_board_budget,time_budget=args.v4_time_budget)
         validation=structure.attrs.get("validation",[])
-        pd.DataFrame(validation,columns=["kind","model","eligible_days","risk_days","alert_days","correct_alert_days","false_alert_days","precision","recall","risk_base_rate","horizon"]).to_csv(args.output_dir/"结构风险客观验证.csv",index=False,encoding="utf-8-sig")
+        pd.DataFrame(validation,columns=["kind","model","eligible_days","risk_days","alert_days","correct_alert_days","false_alert_days","precision","recall","false_positive_rate","alert_rate","risk_base_rate","horizon"]).to_csv(args.output_dir/"结构风险客观验证.csv",index=False,encoding="utf-8-sig")
         structure=v4.attach_member_summary(structure,scored,market_as_of)
         structure.to_csv(args.output_dir/"市场结构20日回放.csv",index=False,encoding="utf-8-sig")
-        cols=["kind","code","name","research_pool","lifecycle","legacy_lifecycle","pullback_evidence","prior_ret5_rank","lifecycle_support_break","lifecycle_relative_loss","lifecycle_displacement","mainline_nature","index_behavior","member_type","ret_5d","mainline_score","ignition_score","exhaustion_score","beta60","vol_ratio60","down_excess_pp","down_hit_ratio","member_count","valid_members","member_coverage","member_breadth_1d","member_breadth_5d","member_breadth_change_pp","member_narrowing_watch","relative_breadth_1d","market_breadth_basis","market_breadth_value","market_breadth_coverage","market_sample_coverage","median_return5_pct","core_return5_pct","core_premium_pp","core_excess5_pp","core_persistence","core_amount_share_change","strong_member_ratio","core_codes","member_mapping_basis","member_error"]
+        cols=["kind","code","name","research_pool","category_coverage","ranking_scope","mainline_confirmation_scope","lifecycle","legacy_lifecycle","pullback_evidence","prior_ret5_rank","lifecycle_support_break","lifecycle_relative_loss","lifecycle_displacement","mainline_nature","index_behavior","member_type","ret_5d","mainline_score","ignition_score","exhaustion_score","beta60","vol_ratio60","down_excess_pp","down_hit_ratio","member_count","valid_members","member_coverage","member_breadth_1d","member_breadth_5d","member_breadth_change_pp","member_narrowing_watch","relative_breadth_1d","market_breadth_basis","market_breadth_value","market_breadth_coverage","market_sample_coverage","median_return5_pct","core_return5_pct","core_premium_pp","core_excess5_pp","core_persistence","core_amount_share_change","strong_member_ratio","core_codes","member_mapping_basis","member_error"]
         scored.reindex(columns=cols).sort_values("ret_5d",ascending=False).to_csv(args.output_dir/"主线性质及核心股.csv",index=False,encoding="utf-8-sig")
         latest=structure.loc[structure["date"].eq(market_as_of.date().isoformat())] if not structure.empty else structure
         # pandas converts missing values to JSON null; no NaN or stale carryover.
@@ -197,6 +197,7 @@ def run(args: argparse.Namespace) -> dict[str, Path]:
     except Exception as exc:
         logging.exception("V4结构分析失败；V3评分保留，不发布结构反馈")
         (args.output_dir/"V4结构错误.txt").write_text(str(exc),encoding="utf-8")
+    scored = v4.apply_coverage_scope(scored,boards)
     scored = enrich_limit_up_surge(scored, provider, captured_at,
                                    args.limit_up_min_today, args.limit_up_min_increase,
                                    args.limit_up_min_ratio, args.workers)
@@ -229,7 +230,7 @@ def run(args: argparse.Namespace) -> dict[str, Path]:
         except Exception as exc:
             logging.exception("历史回放失败；当日扫描仍保留，不能声称通过历史验证")
             (args.output_dir/"历史回放错误.txt").write_text(str(exc),encoding="utf-8")
-    pool_cols=[c for c in ("kind","code","name","research_pool","lifecycle","legacy_lifecycle","pullback_evidence","prior_ret5_rank","lifecycle_support_break","lifecycle_relative_loss","lifecycle_displacement","mainline_score","ignition_score","exhaustion_score","exhaustion_coverage","risk_alert","ret_5d","ret_10d","mainline_blockers","research_permission") if c in scored]
+    pool_cols=[c for c in ("kind","code","name","research_pool","category_coverage","ranking_scope","mainline_confirmation_scope","lifecycle","legacy_lifecycle","pullback_evidence","prior_ret5_rank","lifecycle_support_break","lifecycle_relative_loss","lifecycle_displacement","mainline_score","ignition_score","exhaustion_score","exhaustion_coverage","risk_alert","ret_5d","ret_10d","mainline_blockers","research_permission") if c in scored]
     scored[pool_cols].sort_values(["research_pool","ignition_score"],ascending=[True,False]).to_csv(args.output_dir/"研究候选池.csv",index=False,encoding="utf-8-sig")
     try:
         clusters,pairs=build_theme_clusters(scored,fetched.histories,args.cache_dir,captured_at)
@@ -251,6 +252,7 @@ def run(args: argparse.Namespace) -> dict[str, Path]:
     print("\n=== 数据完整性 ===")
     print(audit_summary.to_string(index=False))
     print("\n=== 主要筛选条件 ===")
+    print("V4.2：行业与概念独立覆盖门槛80%；低覆盖候选单列，不改原始生命周期。rs_5d为同类别同源板块中位数超额，rs_market_5d为独立基准超额。")
     print("V4.1调整/分歧/退潮：前期5日涨幅同源排名前30%且5/10日上涨+短期转弱；确认退潮须价格跌破此前10日支撑和20日均价、相对强度转负且3日跌幅超过2倍此前20日波动率；旧标签保留。")
     print("V4主线性质：独立于V3生命周期；核心股以前5日排序确定、后5日检验；宽度使用固定可比板块集合，覆盖不足不触发预警；防御性根据60日beta、波动和下跌日超额；不授权仓位。")
     print("当前主线：lifecycle = Mainline；主线分 ≥ 80、覆盖率 ≥ 65%、5日趋势 > 0、10日收益 > 0，已知广度 ≥ 45%；排除合成指数，且同源可比板块 ≥ 3。")

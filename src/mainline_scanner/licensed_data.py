@@ -18,13 +18,24 @@ class LicensedTHS:
     def call(self, name, **params):
         # Serialize SDK calls; credentials never enter diagnostics or cache.
         with self._lock:
-            if self._api is None:
-                token=os.getenv("TUSHARE_TOKEN","").strip()
-                if not token: raise RuntimeError("未配置可选授权数据")
-                import tushare as ts
-                self._api=ts.pro_api(token)
             try:
-                frame=getattr(self._api,name)(**params)
+                if self._api is not None:
+                    frame=getattr(self._api,name)(**params)
+                else:
+                    # Official REST HTTPS endpoint; do not install an SDK or log the token.
+                    import requests
+                    token=os.getenv("TUSHARE_TOKEN","").strip()
+                    if not token: raise RuntimeError("未配置可选授权数据")
+                    fields=params.pop("fields","")
+                    response=requests.post("https://api.tushare.pro",json={"api_name":name,"token":token,"params":params,"fields":fields},
+                                           timeout=(8,25),allow_redirects=False)
+                    if response.status_code!=200:
+                        raise RuntimeError("HTTP "+str(response.status_code))
+                    payload=response.json()
+                    if payload.get("code")!=0:
+                        raise RuntimeError("授权服务返回错误码 "+str(payload.get("code")))
+                    data=payload["data"]
+                    frame=pd.DataFrame(data["items"],columns=data["fields"])
             except Exception as exc:
                 raise RuntimeError(f"Tushare {name} 请求失败（{type(exc).__name__}；请检查授权/额度）") from None
             if not isinstance(frame,pd.DataFrame) or frame.empty:

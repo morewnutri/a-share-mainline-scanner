@@ -29,11 +29,27 @@ SNAPSHOT_ARCHIVE_OUT = Path('/content/a-share-mainline-snapshots.zip')
 # ====================
 
 
+def readable_table(frame):
+    """Scoped, explicit foreground/background colors; independent of Colab theme."""
+    table=frame.to_html(index=False,escape=True,na_rep="—",float_format=lambda v:f"{v:.3f}",classes="ashare-table",border=0)
+    return """<style>
+    .ashare-readable {background:#ffffff !important;color:#172033 !important;color-scheme:light;max-width:100%;max-height:560px;overflow:auto;border:1px solid #cbd5e1;border-radius:8px;margin:8px 0 18px}
+    .ashare-readable table {border-collapse:separate !important;border-spacing:0 !important;width:max-content !important;min-width:100%;font-family:Arial,sans-serif;font-size:13px !important;background:#ffffff !important;color:#172033 !important}
+    .ashare-readable th,.ashare-readable td {padding:7px 10px !important;border-bottom:1px solid #d6dee8 !important;border-right:1px solid #e2e8f0 !important;text-align:left !important;white-space:normal !important;min-width:85px;max-width:420px;overflow-wrap:anywhere;color:#172033 !important;background:#ffffff !important}
+    .ashare-readable tbody tr:nth-child(even) td {background:#eef3f8 !important;color:#172033 !important}
+    .ashare-readable thead th {position:sticky;top:0;z-index:2;background:#24364b !important;color:#ffffff !important;font-weight:600}
+    </style><div class="ashare-readable">"""+table+"</div>"
+
+
 def main() -> None:
     try:
-        from IPython.display import Image, Markdown, Code, display
+        from IPython.display import Image, Markdown, Code, HTML, display as ipy_display
     except ImportError as exc:
         raise RuntimeError("此脚本用于 Google Colab；本地请直接运行 mainline-scanner") from exc
+
+    import pandas as pd
+    def display(value):
+        return ipy_display(HTML(readable_table(value)) if isinstance(value,pd.DataFrame) else value)
 
     repo_root = Path(__file__).resolve().parents[1]
     # Keep dependencies isolated from the Colab notebook kernel and market engine.
@@ -122,7 +138,7 @@ def main() -> None:
     else:
         print("全A市场日线文件缺失：自动尝试独立沪深300基准；全A真实成交占比仍缺失。")
     env["A_SHARE_CHINESE_FONT_PATH"]=str(chinese_font)
-    for filename in ("板块完整评分.csv","板块20日回放.csv","新主线客观验证汇总.csv","新主线客观验证明细.csv","实际计算函数.txt","新主线计算权重.csv","新主线参数.csv","退潮风险权重.csv","新主线决策明细.csv","历史回放错误.txt","研究候选池.csv","主题重叠分组.csv","主题重叠证据.csv"):
+    for filename in ("板块完整评分.csv","板块20日回放.csv","新主线客观验证汇总.csv","新主线客观验证明细.csv","实际计算函数.txt","新主线计算权重.csv","新主线参数.csv","退潮风险权重.csv","新主线决策明细.csv","历史回放错误.txt","研究候选池.csv","主题重叠分组.csv","主题重叠证据.csv","关注主题覆盖审计.csv","板块实际强势排名.csv"):
         (output_dir/filename).unlink(missing_ok=True)
     scan_result = subprocess.run(command, cwd=repo_root, text=True, capture_output=True,env=env)
     (output_dir/"运行日志.txt").write_text(scan_result.stdout+"\n--- stderr ---\n"+scan_result.stderr,encoding="utf-8")
@@ -147,6 +163,22 @@ def main() -> None:
 
     scored = pd.read_csv(score_file,dtype={"code":"string"})
     display(Markdown("## V3 数据口径与市场风险约束"))
+    audit_file=output_dir/"数据完整性审计.xlsx"
+    if audit_file.is_file():
+        coverage=pd.read_excel(audit_file,sheet_name="汇总")
+        display(Markdown("### 数据覆盖率（先检查，再解释排名）"))
+        display(coverage[[c for c in ("kind","scan_target","final_scored","omitted_from_scoring","target_coverage_pct") if c in coverage]])
+        if "target_coverage_pct" in coverage and (coverage["target_coverage_pct"]<80).any():
+            display(Markdown("**覆盖不足80%（研究警戒阈值）：所有榜单仅代表成功取数的样本，不可视为全市场主线确认。**"))
+    focus_file=output_dir/"关注主题覆盖审计.csv"
+    if focus_file.is_file():
+        display(Markdown("## 关注主题覆盖审计（关键词仅用于查询，不参与评分）"))
+        focus=pd.read_csv(focus_file,dtype={"code":"string"})
+        display(focus)
+    strength_file=output_dir/"板块实际强势排名.csv"
+    if strength_file.is_file():
+        display(Markdown("## 实际强势排名 Top 30（5日绝对收益排序；非主线确认）"))
+        display(pd.read_csv(strength_file,dtype={"code":"string"}).head(30))
     display(scored[[c for c in ("as_of","scan_mode","benchmark_source","snapshot_alignment") if c in scored]].drop_duplicates())
     if MARKET_REGIME_FILE.is_file():
         import json
@@ -163,7 +195,7 @@ def main() -> None:
     pool_file=output_dir/"研究候选池.csv"
     if pool_file.exists():
         pools=pd.read_csv(pool_file,dtype={"code":"string"})
-        for label,score in [("当前主线","mainline_score"),("新主线形成","ignition_score"),("潜伏观察","ignition_score"),("风险观察","exhaustion_score")]:
+        for label,score in [("当前主线","mainline_score"),("扩散强势观察","mainline_score"),("新主线形成","ignition_score"),("潜伏观察","ignition_score"),("风险观察","exhaustion_score")]:
             display(Markdown("## "+label+"（研究候选，不授权开仓）"))
             display(pools[pools["research_pool"].eq(label)].sort_values(score,ascending=False).head(20))
     cluster_file=output_dir/"主题重叠分组.csv"
@@ -174,6 +206,9 @@ def main() -> None:
     if path.exists():
         d=pd.read_csv(path,dtype={"code":"string"})
         display(Markdown("## 新主线逐项决策明细（前30；完整表见CSV）"))
+        front=["kind","code","name","lifecycle","research_pool","ret_5d","rs_5d","mainline_score","ignition_score","exhaustion_score","ignition_blockers","mainline_blockers"]
+        display(d[[c for c in front if c in d]].head(30))
+        display(Markdown("### 同一批候选的计算明细（可横向滚动）"))
         display(d.head(30))
     if (output_dir/"历史回放错误.txt").exists():
         display(Markdown("**历史回放失败：本次只能查看当日评分，不能评价预测效果。**"))

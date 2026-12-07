@@ -83,6 +83,8 @@ class EastmoneyAkshareProvider:
         self._ths_maps: dict[str, dict[str, str]] = {}
         self._ths_only_keys: set[tuple[str,str]] = set()
         self._ths_catalogs: dict[str, dict[str, str]] = {}
+        self._ths_index_ids: dict[tuple[str,str],str] = {}
+        self._sw_unavailable_reason = None
         self._sw_map: dict[str, str] = {}
         self._sw_history_lock = threading.Lock()
         self._baostock_provider = None
@@ -289,25 +291,34 @@ class EastmoneyAkshareProvider:
             if node is None or not str(node.get("value","")).isdigit():
                 raise ValueError(f"同花顺概念网页未返回可信指数代码: {name}/{outer_code}")
             inner_code = str(node["value"])
+        if not hasattr(self,"_ths_index_ids"): self._ths_index_ids={}
+        self._ths_index_ids[(kind,name)]=inner_code
 
         rows: list[list[str]] = []
+        annual_error=""
         for year in range(int(start[:4]), int(end[:4]) + 1):
             url = f"https://d.10jqka.com.cn/v4/line/bk_{inner_code}/01/{year}.js"
-            response = requests.get(url, headers=headers, timeout=20)
-            response.raise_for_status()
-            text = response.text
-            left, right = text.find("{"), text.rfind("}")
-            if left < 0 or right <= left:
-                continue
-            payload = json.loads(text[left : right + 1])
-            for line in str(payload.get("data", "")).split(";"):
-                values = line.split(",")
-                if len(values) >= 7:
-                    rows.append(values[:7])
+            try:
+                response = requests.get(url, headers=headers, timeout=20)
+                response.raise_for_status()
+                text = response.text
+                left, right = text.find("{"), text.rfind("}")
+                if left < 0 or right <= left:
+                    continue
+                payload = json.loads(text[left : right + 1])
+                for line in str(payload.get("data", "")).split(";"):
+                    values = line.split(",")
+                    if len(values) >= 7:
+                        rows.append(values[:7])
+            except Exception as exc:
+                if getattr(getattr(exc,"response",None),"status_code",None) in (401,403):
+                    raise
+                annual_error=str(exc)
+                break
         columns=["日期","开盘","最高","最低","收盘","成交量","成交额"]
         result=pd.DataFrame(rows,columns=columns)
         route="同花顺年度日线"
-        if not self._raw_has_expected_session(result,end):
+        if annual_error or not self._raw_has_expected_session(result,end):
             # Public recent-history endpoint, same verified index ID. Replace the entire
             # series, never append a partial current bar to a different feed.
             url=f"https://d.10jqka.com.cn/v4/line/bk_{inner_code}/01/last.js"
@@ -330,7 +341,7 @@ class EastmoneyAkshareProvider:
                 result=candidate
                 route="同花顺近期完整日线"
             except Exception as exc:
-                raise RuntimeError(f"年度日线截止={self._actual_end(result)}；近期完整日线失败: {exc}") from exc
+                raise RuntimeError(f"年度日线截止={self._actual_end(result)}；年度请求={annual_error or '完成'}；近期完整日线失败: {exc}") from exc
         if result.empty:
             raise RuntimeError(f"同花顺未返回日线: {name}")
         dates = pd.to_datetime(result["日期"], format="%Y%m%d", errors="coerce")
@@ -349,6 +360,8 @@ class EastmoneyAkshareProvider:
 
     def _load_sw_map(self) -> dict[str, str]:
         """加载申万官方一级/二级行业指数目录。"""
+        if getattr(self,"_sw_unavailable_reason",None):
+            raise RuntimeError(self._sw_unavailable_reason)
         if self._sw_map:
             return self._sw_map
         with self._fallback_lock:
@@ -379,7 +392,13 @@ class EastmoneyAkshareProvider:
 
     def _sw_history(self, name: str, start: str, end: str) -> pd.DataFrame:
         """申万官方一级/二级行业指数日线备用源。"""
-        mapping = self._load_sw_map()
+        if getattr(self,"_sw_unavailable_reason",None):
+            raise RuntimeError(self._sw_unavailable_reason)
+        try:
+            mapping = self._load_sw_map()
+        except requests.exceptions.SSLError:
+            self._sw_unavailable_reason="申万TLS证书验证失败，本轮停止请求；未关闭证书验证"
+            raise RuntimeError(self._sw_unavailable_reason) from None
         code = mapping.get(self._compact_board_name(name)) or mapping.get(self._normalize_board_name(name))
         if not code:
             raise LookupError(f"申万无同名一级/二级行业: {name}")
@@ -579,7 +598,7 @@ class EastmoneyAkshareProvider:
                     licensed = getattr(self,"licensed_ths",None)
                     if licensed is not None and licensed.enabled and ths_only:
                         try:
-                            raw=licensed.history(kind,name,start,end,index_code=code if kind=="industry" else None)
+                            raw=licensed.history(kind,name,start,end,index_code=getattr(self,"_ths_index_ids",{}).get((kind,name),code if kind=="industry" else None))
                             if not self._raw_has_expected_session(raw,end):
                                 raise ValueError(f"授权数据截止={self._actual_end(raw)}，预期={end}")
                         except Exception as exc:

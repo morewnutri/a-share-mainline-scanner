@@ -202,16 +202,20 @@ class EastmoneyAkshareProvider:
                     match = re.search(r"/code/(\d+)/", href)
                     if match and item.get_text(strip=True):
                         mapping[item.get_text(strip=True)] = match.group(1)
-            if kind == "concept":
+            if kind == "concept" or not mapping:
                 try:
-                    extra = self.ak.stock_board_concept_name_ths()
+                    fn = self.ak.stock_board_concept_name_ths if kind == "concept" else self.ak.stock_board_industry_name_ths
+                    extra = fn()
                     if {"name", "code"}.issubset(extra.columns):
                         mapping.update(dict(zip(extra["name"].astype(str), extra["code"].astype(str))))
                 except Exception as exc:
                     LOG.warning("同花顺新增概念目录补充失败，使用静态目录: %s", exc)
             if not mapping:
                 raise RuntimeError(f"同花顺 {kind} 目录无有效映射")
-            normalized = {self._normalize_board_name(name): code for name, code in mapping.items()}
+            candidates: dict[str,set[str]] = {}
+            for name, code in mapping.items():
+                candidates.setdefault(self._normalize_board_name(name),set()).add(str(code))
+            normalized = {name:next(iter(codes)) for name,codes in candidates.items() if len(codes)==1}
             self._ths_maps[kind] = normalized
             self._ths_catalogs[kind] = mapping
             LOG.info("同花顺备用目录已加载: %s %d 个", kind, len(normalized))
@@ -233,9 +237,10 @@ class EastmoneyAkshareProvider:
 
         mapping = self._load_ths_map(kind)
         normalized_name = self._normalize_board_name(name)
-        if normalized_name not in mapping:
-            raise LookupError(f"同花顺无同名板块: {name}")
-        outer_code = mapping[normalized_name]
+        exact = getattr(self,"_ths_catalogs",{}).get(kind,{}).get(str(name))
+        if exact is None and normalized_name not in mapping:
+            raise LookupError(f"同花顺无唯一同名板块: {name}")
+        outer_code = exact if exact is not None else mapping[normalized_name]
         headers = {"User-Agent": "Mozilla/5.0", "Referer": "https://q.10jqka.com.cn/"}
         inner_code = outer_code
         if kind == "concept":

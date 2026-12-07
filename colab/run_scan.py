@@ -38,7 +38,7 @@ def readable_table(frame):
     labels={"kind":"类别","code":"板块代码","name":"板块名称","history_source":"行情来源","catalog_source":"目录来源",
             "as_of":"行情日期","research_pool":"候选池","lifecycle":"生命周期","mainline_score":"主线分",
             "ignition_score":"火种分","legacy_ignition_score":"旧火种分","exhaustion_score":"退潮分",
-            "ret_1d":"1日涨跌%","ret_5d":"5日涨跌%","ret_10d":"10日涨跌%","rs_5d":"5日相对收益百分点",
+            "ret_1d":"1日涨跌%","ret_5d":"5日涨跌%","ret_10d":"10日涨跌%","rs_5d":"5日同源板块中位数超额pp","rs_market_5d":"5日独立基准超额pp","category_coverage":"类别覆盖率(0-1)","ranking_scope":"排名适用范围","mainline_confirmation_scope":"主线确认口径","false_positive_rate":"误报率","alert_rate":"预警日比例","defensive_count":"防御板块数","outperform_count":"跑赢基准板块数","defensive_share_all_boards_pct":"防御占全部板块%","defensive_count_change_5d":"防御数量5日变化","market_sample_attempted":"实际查询样本数","collapse_onset":"首次瓦解","narrowing_onset":"首次收窄","broad_weakness_onset":"首次广泛弱势",
             "mainline_blockers":"主线未通过条件","ignition_blockers":"火种未通过条件",
             "amount_ratio_1_prior20":"当日成交活跃度","amount_ratio_5_prior20":"5日成交活跃度",
             "market_confirmation_rank_score":"市场确认排名分","exhaustion_rank_score":"退潮排名分",
@@ -179,7 +179,7 @@ def main() -> None:
     import pandas as pd
 
     scored = pd.read_csv(score_file,dtype={"code":"string"})
-    display(Markdown("## V4.1 数据口径与市场风险约束"))
+    display(Markdown("## V4.2 数据口径与市场风险约束"))
     if (output_dir/"V4结构错误.txt").is_file():
         display(Markdown("**V4结构层失败，以下仅V3数据有效。**"))
         print((output_dir/"V4结构错误.txt").read_text(encoding="utf-8"))
@@ -231,7 +231,7 @@ def main() -> None:
     pool_file=output_dir/"研究候选池.csv"
     if pool_file.exists():
         pools=pd.read_csv(pool_file,dtype={"code":"string"})
-        for label,score in [("当前主线","mainline_score"),("扩散强势观察","mainline_score"),("强势调整/分歧","mainline_score"),("新主线形成","ignition_score"),("潜伏观察","ignition_score"),("风险观察","exhaustion_score")]:
+        for label,score in [("当前主线","mainline_score"),("扩散强势观察","mainline_score"),("强势调整/分歧","mainline_score"),("新主线形成","ignition_score"),("潜伏观察","ignition_score"),("低覆盖样本观察","mainline_score"),("风险观察","exhaustion_score")]:
             display(Markdown("## "+label+"（研究候选，不授权开仓）"))
             display(pools[pools["research_pool"].eq(label)].sort_values(score,ascending=False).head(20))
     cluster_file=output_dir/"主题重叠分组.csv"

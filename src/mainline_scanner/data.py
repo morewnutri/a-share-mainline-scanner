@@ -80,6 +80,7 @@ class EastmoneyAkshareProvider:
         self._eastmoney_history_available: bool | None = None
         self._fallback_lock = threading.Lock()
         self._ths_maps: dict[str, dict[str, str]] = {}
+        self._ths_only_keys: set[tuple[str,str]] = set()
         self._ths_catalogs: dict[str, dict[str, str]] = {}
         self._sw_map: dict[str, str] = {}
         self._sw_history_lock = threading.Lock()
@@ -186,11 +187,15 @@ class EastmoneyAkshareProvider:
 
             headers = {"User-Agent": "Mozilla/5.0", "Referer": "https://q.10jqka.com.cn/"}
             url = "https://q.10jqka.com.cn/thshy/" if kind == "industry" else "https://q.10jqka.com.cn/gn/detail/code/307822/"
-            response = requests.get(url, headers=headers, timeout=20)
-            response.raise_for_status()
-            soup = BeautifulSoup(response.text, features="lxml")
-            container = soup.find("div", attrs={"class": "cate_inner"})
             mapping: dict[str, str] = {}
+            try:
+                response = requests.get(url, headers=headers, timeout=20)
+                response.raise_for_status()
+                soup = BeautifulSoup(response.text, features="lxml")
+                container = soup.find("div", attrs={"class": "cate_inner"})
+            except Exception as exc:
+                LOG.warning("同花顺网页目录失败，继续尝试独立目录接口: %s", exc)
+                container = None
             if container is not None:
                 for item in container.find_all("a"):
                     href = item.get("href", "")
@@ -204,6 +209,8 @@ class EastmoneyAkshareProvider:
                         mapping.update(dict(zip(extra["name"].astype(str), extra["code"].astype(str))))
                 except Exception as exc:
                     LOG.warning("同花顺新增概念目录补充失败，使用静态目录: %s", exc)
+            if not mapping:
+                raise RuntimeError(f"同花顺 {kind} 目录无有效映射")
             normalized = {self._normalize_board_name(name): code for name, code in mapping.items()}
             self._ths_maps[kind] = normalized
             self._ths_catalogs[kind] = mapping
@@ -377,15 +384,13 @@ class EastmoneyAkshareProvider:
                     try:
                         raw = self._ths_universe(kind)
                         # THS codes belong to a different namespace; never pass them to Eastmoney history.
-                        self._eastmoney_history_available = False
+                        # Source namespace is tracked per board below; do not disable other categories.
                     except Exception as ths_error:
                         raise RuntimeError(
                             f"{kind} 板块列表获取失败: 直连东方财富={direct_error}; "
                             f"AKShare/东方财富={ak_error}; 同花顺={ths_error}"
                         ) from ths_error
             self._write_cache(raw, path)
-        if "目录来源" in raw and raw["目录来源"].eq("同花顺").any():
-            self._eastmoney_history_available = False
         mapping = {
             _find_col(raw.columns, "板块名称", "名称"): "name",
             _find_col(raw.columns, "板块代码", "代码"): "code",
@@ -403,6 +408,23 @@ class EastmoneyAkshareProvider:
         out["code"] = out["code"].astype(str)
         out["kind"] = kind
         out["目录来源"] = out.get("目录来源", pd.Series("东方财富",index=out.index)).fillna("东方财富")
+        # Supplement the primary catalogue with independently named THS boards.
+        # Exact normalized names only; do not equate related themes (e.g. computing and cybersecurity).
+        if not out["目录来源"].eq("同花顺").all():
+            try:
+                secondary = self._ths_universe(kind)
+                known = set(out["name"].map(self._normalize_board_name))
+                extra = secondary.loc[~secondary["板块名称"].map(self._normalize_board_name).isin(known)].rename(columns={"板块名称":"name","板块代码":"code"}).copy()
+                extra["kind"] = kind
+                extra["code"] = extra["code"].astype(str)
+                extra = extra.loc[~extra["code"].isin(out["code"])]
+                out = pd.concat([out,extra],ignore_index=True)
+                LOG.info("%s 同花顺独有目录补充 %d 个板块",kind,len(extra))
+            except Exception as exc:
+                LOG.warning("%s 同花顺目录补充失败（全集不完整）: %s",kind,exc)
+        if not hasattr(self,"_ths_only_keys"):
+            self._ths_only_keys=set()
+        self._ths_only_keys.update((kind,str(code)) for code in out.loc[out["目录来源"].eq("同花顺"),"code"])
         for col in ["snapshot_return", "snapshot_amount", "snapshot_turnover", "up_count", "down_count"]:
             out[col] = pd.to_numeric(out[col], errors="coerce") if col in out else float("nan")
         if {"up_count", "down_count"}.issubset(out.columns):
@@ -463,7 +485,8 @@ class EastmoneyAkshareProvider:
         else:
             eastmoney_error: Exception | None = None
             raw = pd.DataFrame()
-            if self._eastmoney_history_available is not False:
+            ths_only = (kind,str(code)) in getattr(self,"_ths_only_keys",set())
+            if not ths_only and self._eastmoney_history_available is not False:
                 try:
                     raw = self._direct_history(code, start, end)
                     if not self._raw_has_expected_session(raw, end):
@@ -548,9 +571,10 @@ class EastmoneyAkshareProvider:
             r for r in rows
             if not self._history_cache_valid(self._history_path(str(r["kind"]), str(r["code"]), str(r["name"])), start, end)
         ]
-        if uncached and self._eastmoney_history_available is None:
+        probes = [r for r in uncached if (str(r["kind"]),str(r["code"])) not in getattr(self,"_ths_only_keys",set())]
+        if probes and self._eastmoney_history_available is None:
             probe_errors = []
-            for probe in uncached[:3]:
+            for probe in probes[:3]:
                 try:
                     raw = self._direct_history(str(probe["code"]), start, end)
                     if raw.empty:
@@ -591,7 +615,7 @@ class EastmoneyAkshareProvider:
                     else:
                         failures.append({**row, "error": f"有效日线不足: {len(frame)}"})
                 except Exception as exc:  # 单板块失败不终止全局扫描
-                    failures.append({**row, "error": str(exc)[:300]})
+                    failures.append({**row, "error": str(exc)[:1800]})
         return FetchResult(histories=histories, failures=failures)
 
     def get_fund_flows(self, kinds: Iterable[str]) -> pd.DataFrame:

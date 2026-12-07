@@ -94,6 +94,10 @@ def calculate_board_metrics(history: pd.DataFrame) -> dict[str, float | str | pd
         "turnover_ratio_5_20": float(turnover.tail(5).mean() / turnover20) if turnover20 and np.isfinite(turnover20) else np.nan,
         "drawdown_10d": float((close.tail(10) / close.tail(10).cummax() - 1).min() * 100),
         "ret_5d_prior_3d": prior_ret5,
+        "ret_10d_prior_3d": _return(close.iloc[:-3],10),
+        "prior_support10": float(close.iloc[-13:-3].min()) if len(close)>=13 else np.nan,
+        "prior_ma20": float(close.iloc[-23:-3].mean()) if len(close)>=23 else np.nan,
+        "prior_vol20_pct": float(daily.iloc[-23:-3].std(ddof=0)*100) if len(close)>=24 else np.nan,
         "price_efficiency_5d": float(efficiency),
         "amount_ratio_1_prior20": activity_ratio(1), "amount_ratio_5_prior20": activity_ratio(5),
         "breakout_prior20_pct": float((close.iloc[-1]/prior_high20-1)*100) if pd.notna(prior_high20) and prior_high20>0 else np.nan,
@@ -338,6 +342,35 @@ def daily_ignition(group):
     return x
 
 
+def classify_pullback(x):
+    """Independent transition evidence; no snapshot or fitted threshold.
+    A negative acceleration is not itself proof of a failed trend.
+    Prior support and volatility exclude the last three bars.
+    """
+    x=x.copy()
+    def c(k):
+        return pd.to_numeric(x.get(k,pd.Series(np.nan,index=x.index)),errors="coerce")
+    weakening=(c("slope_3d")<0)&(c("acceleration")<0)
+    prior_leader=(c("ret_5d_prior_3d")>0)&(c("ret_10d_prior_3d")>0)&(c("mainline_score")>=60)
+    valid=(c("prior_support10")>0)&(c("prior_ma20")>0)&(c("prior_vol20_pct")>0)&c("last_close").notna()&c("rs_accel_3d").notna()
+    support_break=(c("last_close")<c("prior_support10"))&(c("last_close")<c("prior_ma20"))
+    relative_loss=(c("rs_accel_3d")<0)&(c("rs_5d")<0)
+    displacement=c("ret_3d")<=-2*c("prior_vol20_pct")
+    confirmed=weakening&prior_leader&valid&support_break&relative_loss&displacement
+    orderly=weakening&prior_leader&valid&~support_break&(c("ret_10d")>0)&(c("last_close")>=c("prior_ma20"))&(c("amount_ratio_1_prior20")<=1)&~displacement
+    review=weakening&prior_leader&~confirmed&~orderly
+    x["legacy_lifecycle"]=x["lifecycle"]
+    x.loc[(c("mainline_score")>=60)&weakening,"legacy_lifecycle"]="Decay"
+    x["pullback_evidence"]=np.select([confirmed,orderly,review,weakening],["结构破位+相对转弱+波动位移","趋势支撑尚在/成交未放大","短期转弱但未确认破位","短期减速/未证明前期主线"],default="未触发")
+    x["lifecycle_support_break"]=support_break.where(valid)
+    x["lifecycle_relative_loss"]=relative_loss.where(valid)
+    x["lifecycle_displacement"]=displacement.where(valid)
+    x.loc[review,"lifecycle"]="Divergence"
+    x.loc[orderly,"lifecycle"]="Pullback"
+    x.loc[confirmed,"lifecycle"]="Decay"
+    return x
+
+
 def score_boards(metrics: pd.DataFrame) -> pd.DataFrame:
     if metrics.empty:
         return metrics
@@ -469,7 +502,7 @@ def score_boards(metrics: pd.DataFrame) -> pd.DataFrame:
         x.loc[(x["ignition_score"] >= IGNITION_THRESHOLDS["ignition"]) & x["ignition_gate"], "lifecycle"] = "Ignition"
         x.loc[(x["mainline_score"] >= 80) & main_ok, "lifecycle"] = "Mainline"
         x.loc[(x["crowding_penalty"] >= 8) & (x["mainline_score"] >= 65), "lifecycle"] = "Crowded"
-        x.loc[(x["mainline_score"] >= 60) & (x["slope_3d"] < 0) & (x["acceleration"] < 0), "lifecycle"] = "Decay"
+        x = classify_pullback(x)
         historical_jump = pd.to_numeric(x.get("historical_rank_change_3d", pd.Series(np.nan, index=x.index)), errors="coerce")
         x["miss_diagnosis"] = np.select(
             [(x["ignition_score"] >= 70) & ~x["lifecycle"].eq("Mainline"),

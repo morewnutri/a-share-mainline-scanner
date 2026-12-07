@@ -1,0 +1,295 @@
+"""V4 independent structural observations. No scores or execution permissions are changed."""
+from __future__ import annotations
+import logging
+import time
+import re
+from pathlib import Path
+import numpy as np
+import pandas as pd
+import exchange_calendars as xcals
+
+LOG=logging.getLogger(__name__)
+PARAMS={"coverage":.8,"min_peers":10,"relative_strength_pp":2.0,"min_stock_coverage":.8,
+        "min_members":10,"core_min_count":3,"core_excess_pp":3.0,"core_persistence":.6,
+        "broad_positive":.6,"broad_relative":.1,"defensive_beta":.7,
+        "defensive_vol_ratio":.8,"narrowing_pp":10.0,"member_budget":400,
+        "board_budget":20,"time_budget_seconds":240}
+
+def sessions_to(day,n):
+    cal=xcals.get_calendar("XSHG")
+    day=pd.Timestamp(day).normalize()
+    return pd.DatetimeIndex(cal.sessions_in_range(day-pd.Timedelta(days=n*3+20),day)).tz_localize(None).normalize()[-n:]
+
+def board_panel(boards,histories,market,day):
+    """Fixed current-universe cohort; full aligned history, no forward fill or synthetic indices."""
+    days=sessions_to(day,81)
+    records=[]
+    for row in boards.itertuples():
+        key=(str(row.kind),str(row.code))
+        h=histories.get(key)
+        if h is None or h.empty:
+            continue
+        source=str(h["数据源"].iloc[-1]) if "数据源" in h else ""
+        if "合成" in source or not source:
+            continue
+        dates=pd.to_datetime(h["date"],errors="coerce").dt.normalize()
+        if dates.duplicated().any():
+            continue
+        p=pd.Series(pd.to_numeric(h["close"],errors="coerce").values,index=dates).reindex(days)
+        if p.isna().any() or (p<=0).any():
+            continue
+        records.append((key,p))
+    panel=pd.DataFrame({key:p for key,p in records},index=days)
+    if not panel.empty:
+        panel.columns=pd.MultiIndex.from_tuples(panel.columns,names=["kind","code"])
+    benchmark=pd.Series(np.nan,index=days)
+    if not market.empty and {"date","benchmark_close"}.issubset(market):
+        m=market.copy()
+        m["date"]=pd.to_datetime(m["date"]).dt.normalize()
+        if not m["date"].duplicated().any():
+            benchmark=pd.to_numeric(m.set_index("date")["benchmark_close"],errors="coerce").reindex(days)
+            benchmark=benchmark.where(benchmark>0)
+    return panel,benchmark
+
+def index_structure(panel,benchmark,boards):
+    """20-session descriptive breadth; current surviving directory, not point-in-time backtest."""
+    rows=[]; behavior=[]
+    if panel.empty:
+        return pd.DataFrame(columns=["date","kind","coverage","quality"]),pd.DataFrame(columns=["kind","code","index_behavior"])
+    br=benchmark.pct_change(fill_method=None)
+    b5=benchmark.pct_change(5,fill_method=None)*100
+    for kind in ("industry","concept"):
+        keys=[key for key in panel if key[0]==kind]
+        total=int(boards["kind"].eq(kind).sum())
+        n=len(keys)
+        coverage=n/total if total else 0.
+        quality="样本可比/目录未必完整" if coverage>=PARAMS["coverage"] and n>=PARAMS["min_peers"] else "覆盖不足/不可外推"
+        if not keys:
+            continue
+        px=panel[keys]; r=px.pct_change(fill_method=None); r5=px.pct_change(5,fill_method=None)*100
+        for day in panel.index[-20:]:
+            ret=r.loc[day]; five=r5.loc[day]
+            rs=five-b5.loc[day]
+            strong=(five>0)&(rs>=PARAMS["relative_strength_pp"]) if pd.notna(b5.loc[day]) else None
+            top=five.nlargest(max(1,int(np.ceil(n*.1))))
+            rows.append({"date":day.date().isoformat(),"kind":kind,"target_count":total,"matched_count":n,
+                         "coverage":coverage,"quality":quality,"positive_board_pct":float((ret>0).mean()*100),
+                         "positive_5d_board_pct":float((five>0).mean()*100),"median_5d_pct":float(five.median()),
+                         "strong_board_pct":float(strong.mean()*100) if strong is not None else np.nan,
+                         "top_decile_gap_pp":float(top.mean()-five.median()),"benchmark_5d_pct":b5.loc[day]})
+        for key in keys:
+            rr=r[key].tail(60); bm=br.tail(60)
+            pair=pd.concat([rr,bm],axis=1).dropna()
+            beta=vol=down_excess=down_hit=np.nan
+            down_n=0
+            if len(pair)>=40 and pair.iloc[:,1].var()>0:
+                a,b=pair.iloc[:,0],pair.iloc[:,1]
+                beta=a.cov(b)/b.var(); vol=a.std()/b.std()
+                falling=b<0; down_n=int(falling.sum())
+                if down_n>=10:
+                    diff=a[falling]-b[falling]
+                    down_excess=float(diff.mean()*100); down_hit=float((diff>0).mean())
+            excess=float(r5[key].iloc[-1]-b5.iloc[-1]) if pd.notna(b5.iloc[-1]) else np.nan
+            defensive=bool(pd.notna(beta) and 0<=beta<=PARAMS["defensive_beta"] and vol<=PARAMS["defensive_vol_ratio"] and down_n>=10 and down_excess>0 and down_hit>=.6 and excess>0)
+            behavior.append({"kind":key[0],"code":key[1],"beta60":beta,"vol_ratio60":vol,"down_sessions":down_n,
+                             "down_excess_pp":down_excess,"down_hit_ratio":down_hit,"benchmark_excess5_pp":excess,
+                             "index_behavior":"防御性相对强势候选" if defensive else "未确认防御性质" if pd.notna(beta) else "基准/样本不足"})
+    out=pd.DataFrame(rows)
+    if not out.empty:
+        out["strong_width_change_5d_pp"]=out.groupby("kind")["strong_board_pct"].diff(5)
+        out["gap_change_5d_pp"]=out.groupby("kind")["top_decile_gap_pp"].diff(5)
+        out["narrowing_watch"]=(out["strong_width_change_5d_pp"]<=-PARAMS["narrowing_pp"])&(out["gap_change_5d_pp"]>0)
+    return out,pd.DataFrame(behavior)
+
+def stock_code(value):
+    """Explicit A-share exchange prefixes; no guessed index or B-share code."""
+    s=str(value)
+    if not re.fullmatch(r"\d{6}",s):
+        return None
+    if s.startswith(("600","601","603","605","688","689")): return "sh."+s
+    if s.startswith(("000","001","002","003","300","301")): return "sz."+s
+    if s.startswith(("43","83","87","88","92")): return "bj."+s
+    return None
+
+def membership(provider,row):
+    """Current provider directory, not an archived membership. Fail closed on ambiguous or incomplete pages."""
+    namespace=str(row.get("目录来源",""))
+    if namespace=="东方财富":
+        fn=provider.ak.stock_board_industry_cons_em if row["kind"]=="industry" else provider.ak.stock_board_concept_cons_em
+        raw=fn(symbol=str(row["code"]))
+        col=next((c for c in ("代码","股票代码","code") if c in raw),None)
+        if col is None or raw.empty:
+            raise ValueError("东方财富无成分代码")
+        codes=raw[col].astype(str).str.extract(r"^(\d{6})$",expand=False)
+        if codes.isna().any() or codes.duplicated().any():
+            raise ValueError("成分名单不完整或重复")
+        return set(codes), "东方财富当前目录"
+    if namespace=="同花顺" and row["kind"]=="concept":
+        # Require explicit total page count and distinct rows; do not infer a complete set from page one.
+        import requests
+        from bs4 import BeautifulSoup
+        code=str(row["code"])
+        if not re.fullmatch(r"\d{6}",code):
+            raise ValueError("同花顺目录代码异常")
+        base="https://q.10jqka.com.cn/gn/detail/"
+        headers={"User-Agent":"Mozilla/5.0","Referer":base+"code/"+code+"/"}
+        def page(n):
+            url=base+"field/264648/order/desc/page/"+str(n)+"/ajax/1/code/"+code
+            res=requests.get(url,headers=headers,timeout=10)
+            res.raise_for_status()
+            soup=BeautifulSoup(res.text,"lxml")
+            table=soup.find("table")
+            if table is None:
+                raise ValueError("同花顺成分表缺失")
+            cols=[x.get_text(strip=True) for x in table.find_all("th")]
+            if "代码" not in cols:
+                raise ValueError("同花顺成分表字段异常")
+            pos=cols.index("代码"); codes=[]
+            for tr in table.find_all("tr"):
+                cells=tr.find_all("td")
+                if not cells: continue
+                if len(cells)<=pos or not re.fullmatch(r"\d{6}",cells[pos].get_text(strip=True)):
+                    raise ValueError("同花顺成分行异常")
+                codes.append(cells[pos].get_text(strip=True))
+            node=soup.select_one(".page_info")
+            m=re.fullmatch(r"\s*(\d+)\s*/\s*(\d+)\s*",node.get_text(strip=True)) if node else None
+            if not m or int(m[1])!=n:
+                raise ValueError("未验证同花顺页数，拒绝部分名单")
+            return codes,int(m[2])
+        codes,total=page(1)
+        if not 1<=total<=40:
+            raise ValueError("同花顺页数超出本轮预算")
+        for n in range(2,total+1):
+            chunk,t=page(n)
+            if t!=total or not chunk:
+                raise ValueError("分页变化或空页")
+            codes+=chunk
+        if not codes or len(set(codes))!=len(codes):
+            raise ValueError("名单为空或重复")
+        return set(codes),"同花顺当前目录/分页完整性检查"
+    raise ValueError("此目录命名空间暂未支持独立成分查询")
+
+def stock_history(bs,code,days):
+    full=stock_code(code)
+    if full is None: return None
+    q=bs.query_history_k_data_plus(full,"date,pctChg,amount,tradestatus",start_date=days[0].strftime("%Y-%m-%d"),
+                                 end_date=days[-1].strftime("%Y-%m-%d"),frequency="d",adjustflag="3")
+    if q.error_code!="0": return None
+    rows=[]
+    while q.next(): rows.append(q.get_row_data())
+    if q.error_code!="0" or not rows: return None
+    f=pd.DataFrame(rows,columns=["date","return_pct","amount","trade_status"])
+    f["date"]=pd.to_datetime(f["date"],errors="coerce").dt.normalize()
+    if f["date"].duplicated().any(): return None
+    f=f.set_index("date").reindex(days)
+    for c in ("return_pct","amount","trade_status"):
+        f[c]=pd.to_numeric(f[c],errors="coerce")
+    # Suspensions are not observations of active trading or zero returns.
+    return f.where(f.trade_status.eq(1),np.nan)
+
+def member_structure(codes,histories,benchmark,day,market_breadth=None):
+    """Core selected on previous five sessions, evaluated on next five; disjoint windows."""
+    days=sessions_to(day,10)
+    ret=pd.DataFrame({c:histories[c]["return_pct"].reindex(days) for c in sorted(codes) if c in histories})
+    amount=pd.DataFrame({c:histories[c]["amount"].reindex(days) for c in ret})
+    result={"member_count":len(codes),"valid_members":0,"member_coverage":0.,"member_type":"成分数据不足"}
+    valid=ret.columns[ret.notna().all()]
+    n=len(valid); coverage=n/len(codes) if codes else 0.
+    result.update(valid_members=n,member_coverage=coverage)
+    if n<PARAMS["min_members"] or coverage<PARAMS["min_stock_coverage"]: return result
+    r=ret[valid]; a=amount[valid]
+    past=((1+r.iloc[:5]/100).prod()-1)*100
+    recent=((1+r.iloc[5:]/100).prod()-1)*100
+    core=past.sort_values(ascending=False,kind="stable").head(max(PARAMS["core_min_count"],int(np.ceil(n*.1)))).index
+    b=benchmark.reindex(days).pct_change(fill_method=None)*100
+    b_recent=b.iloc[5:]
+    b5=((1+b_recent/100).prod()-1)*100 if b_recent.notna().all() else np.nan
+    breadth=float((recent>0).mean()); current=float((r.iloc[-1]>0).mean())
+    previous=float((past>0).mean())
+    core_ret=float(recent[core].mean()); median=float(recent.median())
+    persistence=float((r.loc[days[5:],core].median(axis=1)>b_recent).mean()) if b_recent.notna().all() else np.nan
+    rel_breadth=current-market_breadth if market_breadth is not None and np.isfinite(market_breadth) else np.nan
+    conc=np.nan
+    if a.notna().all().all() and (a>=0).all().all() and a.sum().sum()>0:
+        now=a.iloc[5:]; old=a.iloc[:5]
+        if now.sum().sum()>0 and old.sum().sum()>0:
+            conc=float(now[core].sum().sum()/now.sum().sum()-old[core].sum().sum()/old.sum().sum())
+    core_excess=core_ret-b5 if pd.notna(b5) else np.nan
+    core_ok=bool(pd.notna(core_excess) and core_ret>0 and core_excess>=PARAMS["core_excess_pp"] and (recent[core]>0).mean()>=2/3 and persistence>=PARAMS["core_persistence"])
+    broad=bool(breadth>=PARAMS["broad_positive"] and median>0 and pd.notna(b5) and median>b5)
+    result.update(member_type="全面扩散候选" if broad else "核心抱团候选" if core_ok and core_ret-median>=3 else "未确认进攻性质",
+                  member_breadth_1d=current,member_breadth_5d=breadth,member_breadth_prev5=previous,
+                  member_breadth_change_pp=(breadth-previous)*100,relative_breadth_1d=rel_breadth,
+                  median_return5_pct=median,core_return5_pct=core_ret,core_premium_pp=core_ret-median,
+                  core_excess5_pp=core_excess,core_persistence=persistence,core_amount_share_change=conc,
+                  strong_member_ratio=float((recent>=5).mean()),core_codes=",".join(core),core_signal=core_ok)
+    return result
+
+def enrich_v4(scored,boards,histories,market,day,provider,stock_budget=400,board_budget=20,time_budget=240):
+    panel,benchmark=board_panel(boards,histories,market,day)
+    summary,behavior=index_structure(panel,benchmark,boards)
+    out=scored.copy()
+    if not behavior.empty:
+        out=out.merge(behavior,on=["kind","code"],how="left",validate="one_to_one")
+    else:
+        out["index_behavior"]="基准/样本不足"
+    # Multiple independent candidate routes; no keyword weights. Missing board history cannot be fixed by this shortlist.
+    selected=[]; groups=[g for _,g in out.groupby("kind")]
+    for rank in ("ret_5d","mainline_score","ignition_score"):
+        for offset in range(5):
+            for g in groups:
+                ix=g.sort_values(rank,ascending=False,na_position="last").index
+                if offset<len(ix) and ix[offset] not in selected: selected.append(ix[offset])
+    selected=selected[:board_budget]
+    out["member_type"]="未核查/非全市场覆盖"
+    out["member_error"]=""
+    out["member_mapping_basis"]=""
+    out["mainline_nature"]=out["index_behavior"].fillna("性质未确认")
+    if stock_budget<=0 or not selected: return out,summary
+    deadline=time.monotonic()+time_budget
+    maps={}; cache={}; attempted=set()
+    for idx in selected:
+        if time.monotonic()>=deadline:
+            out.at[idx,"member_error"]="本轮时间预算已用完"; continue
+        try:
+            codes,source=membership(provider,out.loc[idx])
+            out.at[idx,"member_mapping_basis"]=source+"；当前名单回溯日线，非历史成分存档"
+            out.at[idx,"member_count"]=len(codes)
+            if len(codes)>stock_budget:
+                raise ValueError("板块超过股票预算，不以头部样本冒充完整广度")
+            maps[idx]=codes
+        except Exception as exc:
+            out.at[idx,"member_error"]=str(exc)
+    if not maps: return out,summary
+    import baostock as bs
+    login=bs.login()
+    if login.error_code!="0":
+        out.loc[list(maps),"member_error"]="BaoStock登录失败: "+str(login.error_msg)
+        return out,summary
+    days=sessions_to(day,10)
+    try:
+        for idx,codes in maps.items():
+            missing=sorted(codes-attempted)
+            if len(attempted)+len(missing)>stock_budget:
+                out.at[idx,"member_error"]="股票预算不足，未以选择性样本计算"; continue
+            for code in missing:
+                if time.monotonic()>=deadline: break
+                attempted.add(code)
+                try:
+                    h=stock_history(bs,code,days)
+                    if h is not None: cache[code]=h
+                except Exception as exc:
+                    LOG.warning("V4个股日线失败 %s: %s",code,exc)
+            vals=member_structure(codes,cache,benchmark,day)
+            for k,v in vals.items(): out.at[idx,k]=v
+            if vals["member_type"]=="成分数据不足":
+                out.at[idx,"member_error"]="有效个股覆盖不足或历史交易不连续"
+            else:
+                nature=vals["member_type"]
+                if nature in ("全面扩散候选","核心抱团候选"):
+                    out.at[idx,"mainline_nature"]=nature
+                elif out.at[idx,"index_behavior"]!="防御性相对强势候选":
+                    out.at[idx,"mainline_nature"]=nature
+    finally:
+        bs.logout()
+    return out,summary

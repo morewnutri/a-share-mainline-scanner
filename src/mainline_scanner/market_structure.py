@@ -51,7 +51,7 @@ def board_panel(boards,histories,market,day):
             benchmark=benchmark.where(benchmark>0)
     return panel,benchmark
 
-def index_structure(panel,benchmark,boards):
+def index_structure(panel,benchmark,boards,replay_days=20):
     """20-session descriptive breadth; current surviving directory, not point-in-time backtest."""
     rows=[]; behavior=[]
     if panel.empty:
@@ -68,7 +68,7 @@ def index_structure(panel,benchmark,boards):
             continue
         px=panel[keys]; r=px.pct_change(fill_method=None); r5=px.pct_change(5,fill_method=None)*100
         previous_leaders=None
-        for day in panel.index[-20:]:
+        for day in panel.index[-replay_days:]:
             ret=r.loc[day]; five=r5.loc[day]
             rs=five-b5.loc[day]
             strong=(five>0)&(rs>=PARAMS["relative_strength_pp"]) if pd.notna(b5.loc[day]) else None
@@ -132,6 +132,40 @@ def index_structure(panel,benchmark,boards):
             out[c]=out[c].astype("boolean").where(out["signal_quality"].str.startswith("研究可用"))
         out.loc[~out["signal_quality"].str.startswith("研究可用"),"breadth_risk_state"]="数据不足/不判断"
     return out,pd.DataFrame(behavior)
+
+def validate_structure(summary,benchmark,horizon=5):
+    """Fixed-rule comparison against independent forward benchmark downside.
+    Research only: overlapping windows, present-vintage cohort, no optimization.
+    """
+    result=[]
+    if summary.empty: return result
+    px=benchmark.sort_index()
+    vol=px.pct_change(fill_method=None).rolling(20,min_periods=20).std()
+    for kind,g in summary.groupby("kind"):
+        samples=[]
+        for row in g.to_dict("records"):
+            if not str(row.get("signal_quality","")).startswith("研究可用"): continue
+            day=pd.Timestamp(row["date"])
+            if day not in px.index: continue
+            i=px.index.get_loc(day)
+            future=px.iloc[i+1:i+1+horizon]
+            if len(future)!=horizon or future.isna().any() or not np.isfinite(px.iloc[i]) or not np.isfinite(vol.iloc[i]) or vol.iloc[i]<=0: continue
+            old=row.get("narrowing_watch")
+            collapse=row.get("collapse_watch")
+            if pd.isna(old) or pd.isna(collapse): continue
+            # Compare on identical eligible days. A future closing decline of two
+            # preceding daily standard deviations is independent of board labels.
+            event=float(future.min()/px.iloc[i]-1)<=-2*float(vol.iloc[i])
+            samples.append((event,bool(old),bool(old or collapse or row["broad_weakness_watch"])))
+        for label,col in (("原收窄",1),("收窄+瓦解+广泛弱势",2)):
+            n=len(samples); events=sum(x[0] for x in samples); alerts=sum(x[col] for x in samples)
+            tp=sum(x[0] and x[col] for x in samples)
+            result.append({"kind":kind,"model":label,"eligible_days":n,"risk_days":events,
+                           "alert_days":alerts,"correct_alert_days":tp,"false_alert_days":alerts-tp,
+                           "precision":tp/alerts if alerts else None,"recall":tp/events if events else None,
+                           "risk_base_rate":events/n if n else None,"horizon":horizon})
+    return result
+
 
 def stock_code(value):
     """Explicit A-share exchange prefixes; no guessed index or B-share code."""
@@ -322,7 +356,9 @@ def sample_market_breadth(bs,day,days,deadline,size=80):
 
 def enrich_v4(scored,boards,histories,market,day,provider,stock_budget=400,board_budget=20,time_budget=240):
     panel,benchmark=board_panel(boards,histories,market,day)
-    summary,behavior=index_structure(panel,benchmark,boards)
+    full_summary,behavior=index_structure(panel,benchmark,boards,replay_days=40)
+    summary=full_summary.groupby("kind",group_keys=False).tail(20).copy() if not full_summary.empty else full_summary
+    summary.attrs["validation"]=validate_structure(full_summary,benchmark)
     out=scored.copy()
     if not behavior.empty:
         out=out.merge(behavior,on=["kind","code"],how="left",validate="one_to_one")
@@ -337,6 +373,7 @@ def enrich_v4(scored,boards,histories,market,day,provider,stock_budget=400,board
                 if offset<len(ix) and ix[offset] not in selected: selected.append(ix[offset])
     selected=selected[:board_budget]
     out["member_type"]="未核查/非全市场覆盖"
+    out["market_breadth_basis"]="尚未取得市场广度"
     out["member_count"]=np.nan
     out["member_coverage"]=np.nan
     out["valid_members"]=np.nan
@@ -387,6 +424,8 @@ def enrich_v4(scored,boards,histories,market,day,provider,stock_budget=400,board
                 cache.update(sample_cache)
             except Exception as exc:
                 sample_info={"market_breadth_basis":"市场广度不可用","market_sample_error":str(exc)}
+        if not np.isfinite(breadth):
+            sample_info["market_breadth_basis"]="市场广度不可用/覆盖或接口不足"
         for k,v in sample_info.items(): out[k]=v
         if not summary.empty:
             latest=summary["date"].eq(pd.Timestamp(day).date().isoformat())

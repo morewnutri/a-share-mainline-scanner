@@ -29,7 +29,7 @@ def board_panel(boards,histories,market,day):
         h=histories.get(key)
         if h is None or h.empty:
             continue
-        source=str(h["数据源"].iloc[-1]) if "数据源" in h else ""
+        source=str(h["data_source"].iloc[-1]) if "data_source" in h else ""
         if "合成" in source or not source:
             continue
         dates=pd.to_datetime(h["date"],errors="coerce").dt.normalize()
@@ -67,16 +67,31 @@ def index_structure(panel,benchmark,boards):
         if not keys:
             continue
         px=panel[keys]; r=px.pct_change(fill_method=None); r5=px.pct_change(5,fill_method=None)*100
+        previous_leaders=None
         for day in panel.index[-20:]:
             ret=r.loc[day]; five=r5.loc[day]
             rs=five-b5.loc[day]
             strong=(five>0)&(rs>=PARAMS["relative_strength_pp"]) if pd.notna(b5.loc[day]) else None
             top=five.nlargest(max(1,int(np.ceil(n*.1))))
+            leaders=set(str(k) for k in five.index[strong]) if strong is not None else None
+            retention=len(leaders & previous_leaders)/len(previous_leaders) if leaders is not None and previous_leaders else np.nan
+            previous_leaders=leaders
+            sample=r.loc[:day].tail(60); bm=br.loc[:day].tail(60)
+            defensive_count=defensive_share=np.nan
+            if len(bm.dropna())>=40 and bm.var()>0 and (bm<0).sum()>=10 and pd.notna(b5.loc[day]):
+                beta=sample.apply(lambda v:v.cov(bm))/bm.var()
+                vr=sample.std()/bm.std()
+                down=sample.loc[bm<0].sub(bm[bm<0],axis=0)
+                defensive=(beta.between(0,PARAMS["defensive_beta"]))&(vr<=PARAMS["defensive_vol_ratio"])&(down.mean()>0)&((down>0).mean()>=.6)&(rs>0)
+                defensive_count=int(defensive.sum())
+                outperform=(rs>0)
+                defensive_share=float((defensive & outperform).sum()/outperform.sum()*100) if outperform.any() else np.nan
             rows.append({"date":day.date().isoformat(),"kind":kind,"target_count":total,"matched_count":n,
                          "coverage":coverage,"quality":quality,"positive_board_pct":float((ret>0).mean()*100),
                          "positive_5d_board_pct":float((five>0).mean()*100),"median_5d_pct":float(five.median()),
                          "strong_board_pct":float(strong.mean()*100) if strong is not None else np.nan,
-                         "top_decile_gap_pp":float(top.mean()-five.median()),"benchmark_5d_pct":b5.loc[day]})
+                         "top_decile_gap_pp":float(top.mean()-five.median()),"benchmark_5d_pct":b5.loc[day],
+                         "leader_retention_pct":retention*100,"defensive_count":defensive_count,"defensive_share_of_outperformers_pct":defensive_share})
         for key in keys:
             rr=r[key].tail(60); bm=br.tail(60)
             pair=pd.concat([rr,bm],axis=1).dropna()
@@ -98,7 +113,12 @@ def index_structure(panel,benchmark,boards):
     if not out.empty:
         out["strong_width_change_5d_pp"]=out.groupby("kind")["strong_board_pct"].diff(5)
         out["gap_change_5d_pp"]=out.groupby("kind")["top_decile_gap_pp"].diff(5)
+        out["defensive_share_change_5d_pp"]=out.groupby("kind")["defensive_share_of_outperformers_pct"].diff(5)
         out["narrowing_watch"]=(out["strong_width_change_5d_pp"]<=-PARAMS["narrowing_pp"])&(out["gap_change_5d_pp"]>0)
+        out["defensive_rotation_watch"]=out["defensive_share_change_5d_pp"].ge(10)&out["benchmark_5d_pct"].lt(0)
+        out["signal_quality"]=np.where(out["quality"].str.startswith("样本可比") & out["benchmark_5d_pct"].notna(),"研究可用/非全A个股广度","仅样本描述，不产生市场提示")
+        for c in ("narrowing_watch","defensive_rotation_watch"):
+            out[c]=out[c].astype("boolean").where(out["signal_quality"].str.startswith("研究可用"))
     return out,pd.DataFrame(behavior)
 
 def stock_code(value):
@@ -225,6 +245,31 @@ def member_structure(codes,histories,benchmark,day,market_breadth=None):
                   strong_member_ratio=float((recent>=5).mean()),core_codes=",".join(core),core_signal=core_ok)
     return result
 
+def sample_market_breadth(bs,day,days,deadline,size=80):
+    """Random sample of active SH/SZ securities from dated list; not all-A breadth."""
+    q=bs.query_all_stock(day=pd.Timestamp(day).strftime("%Y-%m-%d"))
+    if q.error_code!="0": raise ValueError(q.error_msg)
+    rows=[]
+    while q.next(): rows.append(q.get_row_data())
+    if q.error_code!="0": raise ValueError(q.error_msg)
+    f=pd.DataFrame(rows,columns=q.fields)
+    universe=sorted({str(c)[3:] for c in f.loc[f["tradeStatus"].astype(str).eq("1"),"code"] if stock_code(str(c)[3:])==str(c) and str(c).startswith(("sh.","sz."))})
+    rng=np.random.default_rng(2026)
+    sample=sorted(rng.choice(universe,size=min(size,len(universe)),replace=False))
+    valid=[]; cache={}
+    for c in sample:
+        if time.monotonic()>=deadline: break
+        try:
+            h=stock_history(bs,c,days)
+            if h is not None:
+                cache[c]=h
+                if pd.notna(h["return_pct"].iloc[-1]): valid.append(float(h["return_pct"].iloc[-1]))
+        except Exception as exc: LOG.warning("市场抽样失败 %s: %s",c,exc)
+    coverage=len(valid)/len(sample) if len(sample) else 0.
+    value=float(np.mean(np.array(valid)>0)) if coverage>=.8 and len(valid)>=60 else np.nan
+    return {"market_sample_breadth":value,"market_sample_valid":len(valid),"market_sample_target":len(sample),"market_sample_coverage":coverage,"market_sample_universe":len(universe)},cache
+
+
 def enrich_v4(scored,boards,histories,market,day,provider,stock_budget=400,board_budget=20,time_budget=240):
     panel,benchmark=board_panel(boards,histories,market,day)
     summary,behavior=index_structure(panel,benchmark,boards)
@@ -268,8 +313,26 @@ def enrich_v4(scored,boards,histories,market,day,provider,stock_budget=400,board
         return out,summary
     days=sessions_to(day,10)
     try:
+        breadth=np.nan
+        sample_info={}
+        if not market.empty and {"date","market_breadth","price_coverage"}.issubset(market):
+            row=market.loc[pd.to_datetime(market["date"]).dt.normalize().eq(pd.Timestamp(day).normalize())]
+            if len(row)==1 and float(row["price_coverage"].iloc[0])>=.9 and 0<=float(row["market_breadth"].iloc[0])<=1:
+                breadth=float(row["market_breadth"].iloc[0]); sample_info={"market_breadth_basis":"外部全市场文件/覆盖率>=90%"}
+        if not np.isfinite(breadth):
+            try:
+                sample_info,sample_cache=sample_market_breadth(bs,day,days,min(deadline,time.monotonic()+60))
+                breadth=sample_info["market_sample_breadth"]
+                sample_info["market_breadth_basis"]="沪深随机样本估计/非全A"
+                cache.update(sample_cache)
+            except Exception as exc:
+                sample_info={"market_breadth_basis":"市场广度不可用","market_sample_error":str(exc)}
+        for k,v in sample_info.items(): out[k]=v
+        if not summary.empty:
+            latest=summary["date"].eq(pd.Timestamp(day).date().isoformat())
+            for k,v in sample_info.items(): summary.loc[latest,k]=v
         for idx,codes in maps.items():
-            missing=sorted(codes-attempted)
+            missing=sorted(codes-attempted-set(cache))
             if len(attempted)+len(missing)>stock_budget:
                 out.at[idx,"member_error"]="股票预算不足，未以选择性样本计算"; continue
             for code in missing:
@@ -280,7 +343,7 @@ def enrich_v4(scored,boards,histories,market,day,provider,stock_budget=400,board
                     if h is not None: cache[code]=h
                 except Exception as exc:
                     LOG.warning("V4个股日线失败 %s: %s",code,exc)
-            vals=member_structure(codes,cache,benchmark,day)
+            vals=member_structure(codes,cache,benchmark,day,breadth)
             for k,v in vals.items(): out.at[idx,k]=v
             if vals["member_type"]=="成分数据不足":
                 out.at[idx,"member_error"]="有效个股覆盖不足或历史交易不连续"

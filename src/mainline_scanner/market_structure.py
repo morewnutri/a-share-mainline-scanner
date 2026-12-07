@@ -11,7 +11,7 @@ import exchange_calendars as xcals
 LOG=logging.getLogger(__name__)
 PARAMS={"coverage":.8,"min_peers":10,"relative_strength_pp":2.0,"min_stock_coverage":.8,
         "min_members":10,"core_min_count":3,"core_excess_pp":3.0,"core_persistence":.6,
-        "broad_positive":.6,"broad_relative":.1,"defensive_beta":.7,
+        "broad_positive":.6,"defensive_beta":.7,
         "defensive_vol_ratio":.8,"narrowing_pp":10.0,"member_budget":400,
         "board_budget":20,"time_budget_seconds":240}
 
@@ -29,8 +29,8 @@ def board_panel(boards,histories,market,day):
         h=histories.get(key)
         if h is None or h.empty:
             continue
-        source=str(h["data_source"].iloc[-1]) if "data_source" in h else ""
-        if "合成" in source or not source:
+        sources=h["data_source"].dropna().astype(str).unique() if "data_source" in h else []
+        if len(sources)!=1 or "合成" in sources[0] or not sources[0]:
             continue
         dates=pd.to_datetime(h["date"],errors="coerce").dt.normalize()
         if dates.duplicated().any():
@@ -116,8 +116,12 @@ def index_structure(panel,benchmark,boards):
         out["defensive_share_change_5d_pp"]=out.groupby("kind")["defensive_share_of_outperformers_pct"].diff(5)
         out["narrowing_watch"]=(out["strong_width_change_5d_pp"]<=-PARAMS["narrowing_pp"])&(out["gap_change_5d_pp"]>0)
         out["defensive_rotation_watch"]=out["defensive_share_change_5d_pp"].ge(10)&out["benchmark_5d_pct"].lt(0)
+        out["expansion_watch"]=out["strong_width_change_5d_pp"].ge(10)&out["positive_5d_board_pct"].ge(60)
+        out["narrowing_watch"]=out["narrowing_watch"].astype("boolean").where(out["strong_width_change_5d_pp"].notna() & out["gap_change_5d_pp"].notna())
+        out["defensive_rotation_watch"]=out["defensive_rotation_watch"].astype("boolean").where(out["defensive_share_change_5d_pp"].notna() & out["benchmark_5d_pct"].notna())
+        out["expansion_watch"]=out["expansion_watch"].astype("boolean").where(out["strong_width_change_5d_pp"].notna())
         out["signal_quality"]=np.where(out["quality"].str.startswith("样本可比") & out["benchmark_5d_pct"].notna(),"研究可用/非全A个股广度","仅样本描述，不产生市场提示")
-        for c in ("narrowing_watch","defensive_rotation_watch"):
+        for c in ("narrowing_watch","defensive_rotation_watch","expansion_watch"):
             out[c]=out[c].astype("boolean").where(out["signal_quality"].str.startswith("研究可用"))
     return out,pd.DataFrame(behavior)
 
@@ -131,7 +135,7 @@ def stock_code(value):
     if s.startswith(("43","83","87","88","92")): return "bj."+s
     return None
 
-def membership(provider,row):
+def membership(provider,row,deadline=None):
     """Current provider directory, not an archived membership. Fail closed on ambiguous or incomplete pages."""
     namespace=str(row.get("目录来源",""))
     if namespace=="东方财富":
@@ -154,6 +158,8 @@ def membership(provider,row):
         base="https://q.10jqka.com.cn/gn/detail/"
         headers={"User-Agent":"Mozilla/5.0","Referer":base+"code/"+code+"/"}
         def page(n):
+            if deadline is not None and time.monotonic()>=deadline:
+                raise TimeoutError("成分分页超过本轮时间预算")
             url=base+"field/264648/order/desc/page/"+str(n)+"/ajax/1/code/"+code
             res=requests.get(url,headers=headers,timeout=10)
             res.raise_for_status()
@@ -287,6 +293,9 @@ def enrich_v4(scored,boards,histories,market,day,provider,stock_budget=400,board
                 if offset<len(ix) and ix[offset] not in selected: selected.append(ix[offset])
     selected=selected[:board_budget]
     out["member_type"]="未核查/非全市场覆盖"
+    out["member_count"]=np.nan
+    out["member_coverage"]=np.nan
+    out["valid_members"]=np.nan
     out["member_error"]=""
     out["member_mapping_basis"]=""
     out["mainline_nature"]=out["index_behavior"].fillna("性质未确认")
@@ -297,7 +306,7 @@ def enrich_v4(scored,boards,histories,market,day,provider,stock_budget=400,board
         if time.monotonic()>=deadline:
             out.at[idx,"member_error"]="本轮时间预算已用完"; continue
         try:
-            codes,source=membership(provider,out.loc[idx])
+            codes,source=membership(provider,out.loc[idx],deadline)
             out.at[idx,"member_mapping_basis"]=source+"；当前名单回溯日线，非历史成分存档"
             out.at[idx,"member_count"]=len(codes)
             if len(codes)>stock_budget:
@@ -306,6 +315,9 @@ def enrich_v4(scored,boards,histories,market,day,provider,stock_budget=400,board
         except Exception as exc:
             out.at[idx,"member_error"]=str(exc)
     if not maps: return out,summary
+    if time.monotonic()>=deadline:
+        out.loc[list(maps),"member_error"]="本轮时间预算已用完，未获取日线"
+        return out,summary
     import baostock as bs
     login=bs.login()
     if login.error_code!="0":
@@ -332,6 +344,8 @@ def enrich_v4(scored,boards,histories,market,day,provider,stock_budget=400,board
             latest=summary["date"].eq(pd.Timestamp(day).date().isoformat())
             for k,v in sample_info.items(): summary.loc[latest,k]=v
         for idx,codes in maps.items():
+            if time.monotonic()>=deadline and not codes.issubset(cache):
+                out.at[idx,"member_error"]="本轮时间预算已用完"; continue
             missing=sorted(codes-attempted-set(cache))
             if len(attempted)+len(missing)>stock_budget:
                 out.at[idx,"member_error"]="股票预算不足，未以选择性样本计算"; continue

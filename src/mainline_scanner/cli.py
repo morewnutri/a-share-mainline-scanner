@@ -22,6 +22,7 @@ from .manual_checklist import attach_manual_checklist
 from .stock_structure import enrich_candidate_structure
 from .limit_up_surge import enrich_limit_up_surge, surge_rule
 from .theme_clusters import build_theme_clusters
+from . import market_structure as v4
 from .snapshot_store import SnapshotStore
 from .trading_calendar import expected_close_session
 
@@ -79,6 +80,9 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--market-history", type=Path, help="独立全A成交额与可选基准指数日线 CSV")
     p.add_argument("--market-reconciliation-tolerance", type=float, default=.05, help="提供个股成交额总和时允许的最大对账误差")
     p.add_argument("--limit", type=int, default=0, help="仅调试：每类最多抓取N个板块，0为全部")
+    p.add_argument("--v4-stock-budget",type=int,default=400,help="V4成分股独立日线查询预算，0禁用；另有市场抽样80只")
+    p.add_argument("--v4-board-budget",type=int,default=20)
+    p.add_argument("--v4-time-budget",type=int,default=240,help="V4软时间预算秒；不保证单个网络请求时限")
     p.add_argument("--structure-candidates", type=int, default=20, help="自动获取个股结构的每榜候选数；0为关闭")
     p.add_argument("--limit-up-min-today", type=int, default=3, help="涨停突增：当日最少涨停股票数")
     p.add_argument("--limit-up-min-increase", type=int, default=3, help="涨停突增：较前一交易日最少增加数")
@@ -173,6 +177,24 @@ def run(args: argparse.Namespace) -> dict[str, Path]:
     scored = enrich_limit_up_surge(scored, provider, captured_at,
                                    args.limit_up_min_today, args.limit_up_min_increase,
                                    args.limit_up_min_ratio, args.workers)
+    # V4 is an independent research layer; preserve V3 rank/lifecycle.
+    args.output_dir.mkdir(parents=True,exist_ok=True)
+    try:
+        scored,structure=v4.enrich_v4(scored,boards,fetched.histories,market,market_as_of,provider,
+            stock_budget=args.v4_stock_budget,board_budget=args.v4_board_budget,time_budget=args.v4_time_budget)
+        structure.to_csv(args.output_dir/"市场结构20日回放.csv",index=False,encoding="utf-8-sig")
+        cols=["kind","code","name","research_pool","lifecycle","mainline_nature","index_behavior","member_type","ret_5d","mainline_score","ignition_score","exhaustion_score","beta60","vol_ratio60","down_excess_pp","down_hit_ratio","member_count","valid_members","member_coverage","member_breadth_1d","member_breadth_5d","member_breadth_change_pp","relative_breadth_1d","market_breadth_basis","market_sample_coverage","median_return5_pct","core_return5_pct","core_premium_pp","core_excess5_pp","core_persistence","core_amount_share_change","strong_member_ratio","core_codes","member_mapping_basis","member_error"]
+        scored.reindex(columns=cols).sort_values("ret_5d",ascending=False).to_csv(args.output_dir/"主线性质及核心股.csv",index=False,encoding="utf-8-sig")
+        latest=structure.loc[structure["date"].eq(market_as_of.date().isoformat())] if not structure.empty else structure
+        # pandas converts missing values to JSON null; no NaN or stale carryover.
+        payload={"schema_version":"4.0","as_of":market_as_of.date().isoformat(),"generated_at":datetime.now(ZoneInfo("Asia/Shanghai")).isoformat(),
+                 "scope":"CLOSE_ONLY_CURRENT_UNIVERSE","risk_overlay_authorized":False,"trade_authorized":False,
+                 "quality_note":"固定当前目录的板块指数样本；行业/概念可能重叠，不是全A广度，不用于自动调整仓位",
+                 "latest":json.loads(latest.to_json(orient="records",force_ascii=False))}
+        (args.output_dir/"market_structure_feedback.json").write_text(json.dumps(payload,ensure_ascii=False,indent=2),encoding="utf-8")
+    except Exception as exc:
+        logging.exception("V4结构分析失败；V3评分保留，不发布结构反馈")
+        (args.output_dir/"V4结构错误.txt").write_text(str(exc),encoding="utf-8")
     scored.attrs.update(limit_up_min_today=args.limit_up_min_today,
                         limit_up_min_increase=args.limit_up_min_increase,
                         limit_up_min_ratio=args.limit_up_min_ratio)
@@ -217,12 +239,14 @@ def run(args: argparse.Namespace) -> dict[str, Path]:
     from .analysis import _weighted_score, _grouped_score, _rank01, _return, _log_slope
     from .quant_scores import _combine
     functions=(_return,_log_slope,calculate_board_metrics,_rank01,_weighted_score,_grouped_score,daily_ignition,score_boards,enrich_market_history,_combine,add_quant_radar,add_switch_signals,replay_rotation_daily,build_theme_clusters,build_focus_audit,current_strength_table)
-    (args.output_dir/"实际计算函数.txt").write_text("\n\n".join(inspect.getsource(fn) for fn in functions),encoding="utf-8")
+    (args.output_dir/"实际计算函数.txt").write_text("\n\n".join(inspect.getsource(fn) for fn in functions)+"\n\n"+inspect.getsource(v4),encoding="utf-8")
+    pd.DataFrame([{"参数":k,"值":value} for k,value in v4.PARAMS.items()]).to_csv(args.output_dir/"V4结构参数.csv",index=False,encoding="utf-8-sig")
     audit_cols=[c for c in scored if c in ("kind","code","name","lifecycle","research_pool","risk_alert","ignition_score","legacy_ignition_score","ignition_coverage","ignition_seed_gate","ignition_gate","ignition_absolute_gate","ignition_activity_gate","ignition_blockers","mainline_score","mainline_blockers","exhaustion_score","ret_5d","rs_5d","rs_accel_3d","historical_rank_change_3d","amount_ratio_1_prior20","amount_ratio_5_prior20","breakout_prior20_pct","drawdown_10d","price_efficiency_5d","switch_from","switch_reason","benchmark_source","scan_mode") or (c.startswith("ignition_") and c.endswith("_contribution"))]
     scored[audit_cols].sort_values("ignition_score",ascending=False).to_csv(args.output_dir/"新主线决策明细.csv",index=False,encoding="utf-8-sig")
     print("\n=== 数据完整性 ===")
     print(audit_summary.to_string(index=False))
     print("\n=== 主要筛选条件 ===")
+    print("V4主线性质：独立于V3生命周期；核心股以前5日排序确定、后5日检验；宽度使用固定可比板块集合，覆盖不足不触发预警；防御性根据60日beta、波动和下跌日超额；不授权仓位。")
     print("当前主线：lifecycle = Mainline；主线分 ≥ 80、覆盖率 ≥ 65%、5日趋势 > 0、10日收益 > 0，已知广度 ≥ 45%；排除合成指数，且同源可比板块 ≥ 3。")
     print("潜在主线：日线火种分≥60/72，覆盖≥75%，历史≥25，同源≥3，5日收益<8%、10日收益<18%，相对强度及短趋势改善；Ignition还要求绝对上行和成交活跃。无需历史快照。")
     print("新主线权重："+json.dumps(DAILY_IGNITION_WEIGHTS,ensure_ascii=False))

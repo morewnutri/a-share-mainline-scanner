@@ -88,7 +88,7 @@ def main() -> None:
         "from io import BytesIO; fig=plt.figure(); fig.savefig(BytesIO(),format='png'); plt.close(fig); "
         "print('CLI import and Agg PNG rendering: OK',flush=True)"],cwd=repo_root,check=True,env=env)
     if RUN_TESTS:
-        subprocess.run([str(py),"-m","pytest","-q","tests/test_analysis.py","tests/test_research.py","tests/test_snapshot_store.py","tests/test_quant_v2_regressions.py","tests/test_rotation_v3.py"],cwd=repo_root,check=True,env=env)
+        subprocess.run([str(py),"-m","pytest","-q","tests/test_analysis.py","tests/test_research.py","tests/test_snapshot_store.py","tests/test_quant_v2_regressions.py","tests/test_rotation_v3.py","tests/test_colab_runners.py"],cwd=repo_root,check=True,env=env)
 
     # Matplotlib 可能命中一个“声明支持中文但字形不完整”的字体；按文件绝对路径注册。
     font_candidates = [

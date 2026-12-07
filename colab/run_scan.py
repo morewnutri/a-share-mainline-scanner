@@ -18,7 +18,8 @@ V4_STOCK_BUDGET = 400
 V4_BOARD_BUDGET = 20
 V4_TIME_BUDGET = 240
 RUN_TESTS = True
-PRINT_CALCULATION_SOURCE = True
+PRINT_CALCULATION_SOURCE = False
+VERBOSE_DIAGNOSTICS = False  # True restores the full development report
 MARKET_REGIME_FILE = Path("/content/a_share_risk_v22/output/market_regime.json")
 REFRESH = False
 SCAN_ALL_SOURCE_BOARDS = True
@@ -54,6 +55,97 @@ def readable_table(frame):
     .ashare-readable tbody tr:nth-child(even) td {background:#eef3f8 !important;color:#172033 !important}
     .ashare-readable thead th {position:sticky;top:0;z-index:2;background:#24364b !important;color:#ffffff !important;font-weight:600}
     </style><div class="ashare-readable">"""+table+"</div>"
+
+
+def compact_report(scored,root,font,display,Markdown,Image):
+    """Daily research view. Full tables and source remain on disk."""
+    import pandas as pd
+    import json
+    def md(t): display(Markdown(t))
+    def read(file):
+        p=root/file
+        try: return pd.read_csv(p,dtype={"code":"string"}) if p.is_file() else pd.DataFrame()
+        except pd.errors.EmptyDataError: return pd.DataFrame()
+    names={"industry":"行业汇总","concept":"概念汇总"}
+    states={"Mainline":"当前主线","Diffusion":"扩散观察","Pullback":"回撤整理","Divergence":"分歧","Decay":"确认退潮","Crowded":"拥挤","Seed":"潜伏","Ignition":"启动","Dormant":"普通"}
+    labels={"kind":"类别","name":"板块","research_pool":"研究阶段","lifecycle":"生命周期","mainline_score":"主线分","ignition_score":"火种分","exhaustion_score":"退潮分","ret_1d":"当日%","ret_5d":"5日%","ret_10d":"10日%","rs_market_5d":"5日基准超额pp","persistence_state":"延续观察","burst_date":"近期启动日","burst_age":"启动后交易日","burst_return_pct":"启动日涨幅%","burst_amount_ratio":"启动日成交倍数","follow_excess_pp":"启动后超额pp","follow_excess_days":"后续跑赢日数","burst_gain_retained":"启动涨幅保留倍数","post_peak_drawdown_pct":"启动后回撤%","excess_days5":"近5日跑赢天数","member_type":"成分证据","member_error":"核查失败原因","member_coverage":"成分覆盖率","mainline_nature":"性质","pullback_evidence":"分歧/退潮依据","prior_ret5_rank":"前期强度分位"}
+    def table(d,cols,limit=None):
+        if d.empty: md("本次无符合条件的有效记录。"); return
+        v=d.reindex(columns=cols).copy()
+        if "kind" in v: v["kind"]=v["kind"].map({"industry":"行业","concept":"概念"}).fillna(v["kind"])
+        if "lifecycle" in v: v["lifecycle"]=v["lifecycle"].map(states).fillna(v["lifecycle"])
+        display(v.rename(columns=labels).head(limit) if limit else v.rename(columns=labels))
+    md("# V4.3 每日板块研究报告")
+    summary=read("市场结构20日回放.csv")
+    audit=read("主线性质及核心股.csv")
+    md("## 1. 市场结构与数据质量")
+    md("- 行业/概念均为类别汇总，不是单个板块。强势宽度＝5日正收益且跑赢独立基准≥2pp的板块比例。\\n- 留存率＝昨日强势板块中今天仍强的比例；覆盖不足80%不作结构判断。\\n- 收窄、瓦解与防御轮动是市场状态观察，不授权开仓。")
+    if not summary.empty:
+        latest=summary.sort_values("date").groupby("kind",sort=False).tail(1).copy()
+        latest["kind"]=latest["kind"].map(names)
+        cols={"kind":"统计口径","date":"交易日","matched_count":"可比板块","target_count":"目录数量","positive_board_pct":"今日上涨%","strong_board_pct":"强势宽度%","strong_width_change_5d_pp":"宽度5日变化pp","leader_retention_pct":"强势留存%","defensive_count":"防御板块数","breadth_risk_state":"当前结构"}
+        display(latest.reindex(columns=list(cols)).rename(columns=cols))
+        row=latest.iloc[-1]
+        if pd.notna(row.get("market_breadth_value")):
+            md(f"沪深市场广度：**{float(row['market_breadth_value']):.1%}**（{row.get('market_breadth_basis','口径未标记')}；非全A）。")
+        else: md("独立市场广度未取得有效数据。")
+        try:
+            import matplotlib.pyplot as plt
+            from matplotlib.font_manager import FontProperties
+            fp=FontProperties(fname=str(font))
+            fig,ax=plt.subplots(figsize=(9,3.4))
+            for k,g in summary.groupby("kind"):
+                ax.plot(pd.to_datetime(g["date"]),g["strong_board_pct"].where(g["coverage"].ge(.8)),label=names.get(k,k),marker=".",linewidth=1.8)
+            ax.set_ylim(0,100); ax.set_ylabel("强势宽度 %",fontproperties=fp)
+            ax.legend(prop=fp); ax.grid(alpha=.2); fig.autofmt_xdate(); fig.tight_layout()
+            p=root/"市场强势宽度20日.png"; fig.savefig(p,dpi=140,facecolor="white"); plt.close(fig)
+            display(Image(filename=str(p)))
+        except Exception as e: md("宽度图未生成："+str(e))
+    else: md("市场结构数据缺失；不可判断。")
+    if (root/"V4结构错误.txt").is_file(): md("**结构层计算失败：** "+(root/"V4结构错误.txt").read_text(encoding="utf-8"))
+    verified=audit.get("member_type",pd.Series(dtype=str)).isin(["全面扩散候选","核心抱团候选","未确认进攻性质"]).sum()
+    limits=scored.get("limit_up_status",pd.Series(dtype=str)).eq("已核实").sum()
+    md(f"本次成功评分 **{len(scored)}** 个板块；成分结构核实 **{verified}** 个；涨停核实 **{limits}/{len(scored)}**。成分失败时不得确认抱团或全面扩散。")
+    if not MARKET_REGIME_FILE.is_file(): md("市场环境报告未找到；不推导账户仓位。")
+    else:
+        try:
+            m=json.loads(MARKET_REGIME_FILE.read_text(encoding="utf-8"))
+            md(f"市场模块日期：{m.get('expected_completed_session')}；仅独立对照，不授权开仓。")
+        except Exception: md("市场模块报告读取失败。")
+    eligible=scored.get("category_rank_eligible",pd.Series(False,index=scored.index)).eq(True)
+    md("## 2. 当前及前期主线")
+    md("- 当前主线：主线分≥80、评分覆盖≥65%、5日趋势向上、10日正收益；已知广度≥45%。\\n- 分歧/回撤：前期强势、短期减速但未确认退潮；退潮要求独立支撑、相对强度和波动位移同时恶化。\\n- 按当前主线、扩散、分歧和风险分组展示；前期主线按10日收益排序，不因今日走弱而消失。")
+    parts=[]
+    for pool,sort,n in [("当前主线","mainline_score",10),("扩散强势观察","mainline_score",8),("强势调整/分歧","ret_10d",15),("风险观察","exhaustion_score",8)]:
+        g=scored[scored["research_pool"].eq(pool)]
+        if pool!="风险观察": g=g[eligible.reindex(g.index)]
+        parts.append(g.sort_values(sort,ascending=False).head(n))
+    main=pd.concat(parts)
+    table(main,["kind","name","research_pool","ret_1d","ret_5d","ret_10d","rs_market_5d","mainline_score","exhaustion_score","persistence_state","mainline_nature"])
+    md("## 3. 新启动方向：持续性观察")
+    md("- 近期启动＝最近10日内，正收益且跑赢基准、涨幅≥此前20日日收益标准差的1.5倍，前三日无同类脉冲。\\n- 启动日不判断持续性；后续至少2日，保留启动涨幅≥50%、累计跑赢基准且至少半数交易日跑赢，标为延续证据较强；涨幅保留不足50%提示回吐。\\n- 火种沿用原评分；持续性标签不调整评分或代表预测概率。成交倍数为启动日相对前20日中位数；成分确认仍独立。")
+    pool=scored["research_pool"].isin(["新主线形成","潜伏观察"])
+    age=pd.to_numeric(scored.get("burst_age",pd.Series(float("nan"),index=scored.index)),errors="coerce")
+    # Include recent impulses outside old leader pools; even failed impulses remain visible.
+    pulse=age.notna() & ~scored["research_pool"].isin(["当前主线","扩散强势观察","强势调整/分歧","风险观察"])
+    new=scored[eligible&(pool|pulse)].copy()
+    new["_pulse"]=new["research_pool"].eq("新主线形成").astype(int)
+    new=new.sort_values(["_pulse","ignition_score"],ascending=False)
+    table(new,["kind","name","research_pool","ignition_score","ret_5d","burst_date","burst_age","burst_return_pct","burst_amount_ratio","follow_excess_pp","follow_excess_days","burst_gain_retained","post_peak_drawdown_pct","persistence_state"],20)
+    md("## 4. 成分核查明细")
+    md("- 至少10只有效成分且覆盖≥80%；前5日选核心，后5日验证。全面扩散需要5日正收益成分≥60%；抱团需要核心超额≥3pp、核心收益差≥3pp及持续性≥60%。\\n- 未核查不是没有抱团。")
+    if not audit.empty:
+        checked=audit[audit["member_mapping_basis"].notna()|audit["member_error"].notna()]
+        table(checked,["kind","name","research_pool","ret_5d","mainline_score","ignition_score","mainline_nature","member_type","member_coverage","member_error"],30)
+    else: md("成分核查文件缺失。")
+    md("## 5. 验证与完整文件")
+    validation=read("结构风险客观验证.csv")
+    if not validation.empty:
+        original=validation[validation["model"].eq("原收窄")]
+        for row in original.itertuples():
+            md(f"- {names.get(row.kind,row.kind)}：原收窄命中 {row.correct_alert_days}/{row.alert_days}，有效样本 {row.eligible_days} 日；预测目标为未来5日基准收盘跌幅达到前20日波动率2倍。短样本、重叠窗口，不证明预测能力。")
+    md("- 完整验证、参数、源码、关注主题覆盖审计和所有旧榜单均保存在结果目录；默认不展开。VERBOSE_DIAGNOSTICS=True 恢复开发报告。PRINT_CALCULATION_SOURCE=True 单独显示源码。")
+    print("结果目录：",root)
 
 
 def main() -> None:
@@ -155,7 +247,7 @@ def main() -> None:
     else:
         print("全A市场日线文件缺失：自动尝试独立沪深300基准；全A真实成交占比仍缺失。")
     env["A_SHARE_CHINESE_FONT_PATH"]=str(chinese_font)
-    for filename in ("板块完整评分.csv","板块20日回放.csv","新主线客观验证汇总.csv","新主线客观验证明细.csv","实际计算函数.txt","新主线计算权重.csv","新主线参数.csv","退潮风险权重.csv","新主线决策明细.csv","历史回放错误.txt","研究候选池.csv","主题重叠分组.csv","主题重叠证据.csv","关注主题覆盖审计.csv","板块实际强势排名.csv","主线性质及核心股.csv","市场结构20日回放.csv","market_structure_feedback.json","V4结构错误.txt","V4结构参数.csv","结构风险客观验证.csv"):
+    for filename in ("板块完整评分.csv","板块20日回放.csv","新主线客观验证汇总.csv","新主线客观验证明细.csv","实际计算函数.txt","新主线计算权重.csv","新主线参数.csv","退潮风险权重.csv","新主线决策明细.csv","历史回放错误.txt","研究候选池.csv","主题重叠分组.csv","主题重叠证据.csv","关注主题覆盖审计.csv","板块实际强势排名.csv","主线性质及核心股.csv","市场结构20日回放.csv","market_structure_feedback.json","V4结构错误.txt","V4结构参数.csv","结构风险客观验证.csv","启动持续性观察.csv"):
         (output_dir/filename).unlink(missing_ok=True)
     scan_result = subprocess.run(command, cwd=repo_root, text=True, capture_output=True,env=env)
     (output_dir/"运行日志.txt").write_text(scan_result.stdout+"\n--- stderr ---\n"+scan_result.stderr,encoding="utf-8")
@@ -169,7 +261,7 @@ def main() -> None:
     if not score_file.is_file() or score_file.stat().st_size == 0:
         raise RuntimeError("扫描器未生成本次有效评分文件；请检查运行日志.txt，不读取旧结果。")
     rules = scan_result.stdout.split("=== 主要筛选条件 ===", 1)
-    if len(rules) == 2:
+    if len(rules) == 2 and VERBOSE_DIAGNOSTICS:
         print("=== 主要筛选条件 ===" + rules[1].split("===", 1)[0])
     with zipfile.ZipFile(SNAPSHOT_ARCHIVE_OUT, 'w', compression=zipfile.ZIP_DEFLATED) as archive:
         for path in snapshot_dir.glob('*.csv.gz'):
@@ -179,6 +271,11 @@ def main() -> None:
     import pandas as pd
 
     scored = pd.read_csv(score_file,dtype={"code":"string"})
+    if not VERBOSE_DIAGNOSTICS:
+        compact_report(scored,output_dir,chinese_font,display,Markdown,Image)
+        if PRINT_CALCULATION_SOURCE:
+            display(Code((output_dir/"实际计算函数.txt").read_text(encoding="utf-8"),language="python"))
+        return
     display(Markdown("## V4.2 数据口径与市场风险约束"))
     if (output_dir/"V4结构错误.txt").is_file():
         display(Markdown("**V4结构层失败，以下仅V3数据有效。**"))

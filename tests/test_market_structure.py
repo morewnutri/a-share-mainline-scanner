@@ -111,3 +111,47 @@ def test_licensed_index_and_constituent_identity():
     with pytest.raises(LookupError): source.members("concept","算力")
     api.ths_member=lambda **kw:member.iloc[:1]
     with pytest.raises(ValueError): source.members("concept","华为昇腾")
+
+
+def test_category_scope_keeps_observed_score_but_excludes_incomplete_industry():
+    from mainline_scanner.market_structure import apply_coverage_scope
+    boards=pd.DataFrame({"kind":["industry"]*5+["concept"]*2,"code":["a","b","c","d","e","x","y"]})
+    scored=pd.DataFrame({"kind":["industry","concept","concept"],"code":["a","x","y"],
+                         "history_source":"同花顺","research_pool":["当前主线","当前主线","风险观察"],
+                         "lifecycle":["Mainline","Mainline","Decay"],"mainline_score":[83,81,60]})
+    result=apply_coverage_scope(scored,boards)
+    assert result.iloc[0]["research_pool"]=="低覆盖样本观察"
+    assert result.iloc[0]["lifecycle"]=="Mainline"
+    assert result.iloc[0]["mainline_score"]==83
+    assert not bool(result.iloc[0]["category_rank_eligible"])
+    assert result.iloc[1]["research_pool"]=="当前主线"
+    assert result.iloc[2]["research_pool"]=="风险观察"
+
+
+def test_market_sample_uses_one_day_and_keeps_rng_order(monkeypatch):
+    from mainline_scanner import market_structure as ms
+    import time
+    class Result:
+        error_code="0"
+        fields=["code","tradeStatus"]
+        def __init__(self):
+            self.rows=iter([[f"sz.{i:06d}","1"] for i in range(1,101)])
+        def next(self):
+            self.row=next(self.rows,None)
+            return self.row is not None
+        def get_row_data(self):
+            return self.row
+    class BS:
+        def query_all_stock(self,**kwargs): return Result()
+    calls=[]
+    def fake(bs,code,days):
+        assert len(days)==1
+        calls.append(code)
+        return pd.DataFrame({"return_pct":[1.]},index=days)
+    monkeypatch.setattr(ms,"stock_history",fake)
+    days=ms.sessions_to(DAY,10)
+    result,cache=ms.sample_market_breadth(BS(),DAY,days,time.monotonic()+10)
+    assert len(calls)==80 and calls!=sorted(calls)
+    assert result["market_sample_attempted"]==80
+    assert result["market_breadth_value"]==1
+    assert cache=={}

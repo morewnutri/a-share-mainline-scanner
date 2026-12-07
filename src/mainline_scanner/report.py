@@ -179,7 +179,7 @@ def write_outputs(
             continue
         order = scored.sort_values(sort_col, ascending=False, na_position="last")
         if title == "市场确认主线":
-            order = order[order["lifecycle"].eq("Mainline")]
+            order = order[order["lifecycle"].eq("Mainline") & order.get("category_rank_eligible",pd.Series(True,index=order.index)).fillna(False)]
         elif title == "量化火种":
             order = order[order["lifecycle"].isin(["Seed", "Ignition"])]
         elif title == "结构强势":
@@ -204,7 +204,7 @@ def write_outputs(
     sideways.to_csv(sideways_csv, index=False, encoding="utf-8-sig")
     with pd.ExcelWriter(xlsx, engine="openpyxl") as writer:
         scored.to_excel(writer, sheet_name="完整评分", index=False)
-        scored[scored["lifecycle"].eq("Mainline")].to_excel(writer, sheet_name="当前主线", index=False)
+        scored[scored["lifecycle"].eq("Mainline") & scored.get("category_rank_eligible",pd.Series(True,index=scored.index)).fillna(False)].to_excel(writer, sheet_name="当前主线", index=False)
         if "lifecycle" in scored:
             scored[scored["lifecycle"].isin(["Seed", "Ignition"])].sort_values("ignition_score", ascending=False).to_excel(
                 writer, sheet_name="火种雷达", index=False,
@@ -243,7 +243,7 @@ def write_outputs(
         audit[audit["is_omitted"]].to_csv(omitted_csv, index=False, encoding="utf-8-sig")
 
     display_scored = _deduplicate_for_display(scored)
-    main = display_scored[display_scored["lifecycle"].eq("Mainline")].sort_values("mainline_score", ascending=False)
+    main = display_scored[display_scored["lifecycle"].eq("Mainline") & display_scored.get("category_rank_eligible",pd.Series(True,index=display_scored.index)).fillna(False)].sort_values("mainline_score", ascending=False)
     candidate = _deduplicate_for_display(scored, "ignition_score")
     candidate = candidate[candidate.get("lifecycle", pd.Series(index=candidate.index, dtype=str)).isin(["Seed", "Ignition"])].sort_values("ignition_score", ascending=False)
     sideways_display = _deduplicate_for_display(scored, "sideways_seed_score")

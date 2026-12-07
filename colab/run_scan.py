@@ -31,7 +31,18 @@ SNAPSHOT_ARCHIVE_OUT = Path('/content/a-share-mainline-snapshots.zip')
 
 def readable_table(frame):
     """Scoped, explicit foreground/background colors; independent of Colab theme."""
-    table=frame.to_html(index=False,escape=True,na_rep="—",float_format=lambda v:f"{v:.3f}",classes="ashare-table",border=0)
+    # Keep machine-readable CSV field names; translate only the notebook view.
+    labels={"kind":"类别","code":"板块代码","name":"板块名称","history_source":"行情来源","catalog_source":"目录来源",
+            "as_of":"行情日期","research_pool":"候选池","lifecycle":"生命周期","mainline_score":"主线分",
+            "ignition_score":"火种分","legacy_ignition_score":"旧火种分","exhaustion_score":"退潮分",
+            "ret_1d":"1日涨跌%","ret_5d":"5日涨跌%","ret_10d":"10日涨跌%","rs_5d":"5日相对收益百分点",
+            "mainline_blockers":"主线未通过条件","ignition_blockers":"火种未通过条件",
+            "amount_ratio_1_prior20":"当日成交活跃度","amount_ratio_5_prior20":"5日成交活跃度",
+            "market_confirmation_rank_score":"市场确认排名分","exhaustion_rank_score":"退潮排名分",
+            "audit_status":"数据状态","fetch_error":"取数失败原因","in_final_scoring":"是否参与评分",
+            "history_end":"日线截止日","history_rows":"日线数","scan_target":"目标数","final_scored":"成功评分数",
+            "target_coverage_pct":"覆盖率%","omitted_from_scoring":"遗漏数"}
+    table=frame.rename(columns=labels).to_html(index=False,escape=True,na_rep="—",float_format=lambda v:f"{v:.3f}",classes="ashare-table",border=0)
     return """<style>
     .ashare-readable {background:#ffffff !important;color:#172033 !important;color-scheme:light;max-width:100%;max-height:560px;overflow:auto;border:1px solid #cbd5e1;border-radius:8px;margin:8px 0 18px}
     .ashare-readable table {border-collapse:separate !important;border-spacing:0 !important;width:max-content !important;min-width:100%;font-family:Arial,sans-serif;font-size:13px !important;background:#ffffff !important;color:#172033 !important}

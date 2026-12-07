@@ -32,7 +32,7 @@ FOCUS_QUERIES = {"华为昇腾/算力":["华为","昇腾","晟腾","算力","东
 
 
 def build_focus_audit(audit, scored):
-    cols = ["kind","code","name","research_pool","lifecycle","mainline_score","ignition_score","exhaustion_score","ret_1d","ret_5d","ret_10d","rs_5d","amount_ratio_1_prior20","amount_ratio_5_prior20","mainline_blockers","ignition_blockers"]
+    cols = ["kind","code","name","research_pool","lifecycle","mainline_nature","member_type","member_error","mainline_score","ignition_score","exhaustion_score","ret_1d","ret_5d","ret_10d","rs_5d","amount_ratio_1_prior20","amount_ratio_5_prior20","mainline_blockers","ignition_blockers"]
     base=audit[[c for c in ("kind","code","name","catalog_source","audit_status","history_source","行情获取路径","供应商目录代码","供应商指数代码","history_rows","history_end","fetch_error","in_final_scoring") if c in audit]].copy()
     fields=scored[[c for c in cols if c in scored]].drop(columns="name",errors="ignore")
     base=base.merge(fields,on=["kind","code"],how="left",validate="one_to_one") if not base.duplicated(["kind","code"]).any() else base.merge(fields,on=["kind","code"],how="left")
@@ -49,7 +49,7 @@ def build_focus_audit(audit, scored):
 
 def current_strength_table(scored):
     # Transparent descriptive view, not an alternative confirmation rule.
-    cols=["kind","code","name","history_source","as_of","ret_1d","ret_5d","ret_10d","rs_5d","mainline_score","ignition_score","exhaustion_score","lifecycle","research_pool","mainline_blockers","amount_ratio_1_prior20","amount_ratio_5_prior20"]
+    cols=["kind","code","name","history_source","as_of","ret_1d","ret_5d","ret_10d","rs_5d","mainline_score","ignition_score","exhaustion_score","lifecycle","research_pool","mainline_nature","member_type","mainline_blockers","amount_ratio_1_prior20","amount_ratio_5_prior20"]
     return scored[[c for c in cols if c in scored]].sort_values(["ret_5d","ret_10d"],ascending=False,na_position="last")
 
 
@@ -179,11 +179,14 @@ def run(args: argparse.Namespace) -> dict[str, Path]:
                                    args.limit_up_min_ratio, args.workers)
     # V4 is an independent research layer; preserve V3 rank/lifecycle.
     args.output_dir.mkdir(parents=True,exist_ok=True)
+    for filename in ("market_structure_feedback.json","市场结构20日回放.csv","主线性质及核心股.csv","V4结构错误.txt"):
+        (args.output_dir/filename).unlink(missing_ok=True)
     try:
         scored,structure=v4.enrich_v4(scored,boards,fetched.histories,market,market_as_of,provider,
             stock_budget=args.v4_stock_budget,board_budget=args.v4_board_budget,time_budget=args.v4_time_budget)
+        structure=v4.attach_member_summary(structure,scored,market_as_of)
         structure.to_csv(args.output_dir/"市场结构20日回放.csv",index=False,encoding="utf-8-sig")
-        cols=["kind","code","name","research_pool","lifecycle","mainline_nature","index_behavior","member_type","ret_5d","mainline_score","ignition_score","exhaustion_score","beta60","vol_ratio60","down_excess_pp","down_hit_ratio","member_count","valid_members","member_coverage","member_breadth_1d","member_breadth_5d","member_breadth_change_pp","relative_breadth_1d","market_breadth_basis","market_sample_coverage","median_return5_pct","core_return5_pct","core_premium_pp","core_excess5_pp","core_persistence","core_amount_share_change","strong_member_ratio","core_codes","member_mapping_basis","member_error"]
+        cols=["kind","code","name","research_pool","lifecycle","mainline_nature","index_behavior","member_type","ret_5d","mainline_score","ignition_score","exhaustion_score","beta60","vol_ratio60","down_excess_pp","down_hit_ratio","member_count","valid_members","member_coverage","member_breadth_1d","member_breadth_5d","member_breadth_change_pp","member_narrowing_watch","relative_breadth_1d","market_breadth_basis","market_sample_coverage","median_return5_pct","core_return5_pct","core_premium_pp","core_excess5_pp","core_persistence","core_amount_share_change","strong_member_ratio","core_codes","member_mapping_basis","member_error"]
         scored.reindex(columns=cols).sort_values("ret_5d",ascending=False).to_csv(args.output_dir/"主线性质及核心股.csv",index=False,encoding="utf-8-sig")
         latest=structure.loc[structure["date"].eq(market_as_of.date().isoformat())] if not structure.empty else structure
         # pandas converts missing values to JSON null; no NaN or stale carryover.

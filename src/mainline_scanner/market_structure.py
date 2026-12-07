@@ -114,15 +114,23 @@ def index_structure(panel,benchmark,boards):
         out["strong_width_change_5d_pp"]=out.groupby("kind")["strong_board_pct"].diff(5)
         out["gap_change_5d_pp"]=out.groupby("kind")["top_decile_gap_pp"].diff(5)
         out["defensive_share_change_5d_pp"]=out.groupby("kind")["defensive_share_of_outperformers_pct"].diff(5)
+        # Separate concentration from broad loss of participation. Falling head premium
+        # cannot negate a broad collapse. Level and change are independent evidence.
         out["narrowing_watch"]=(out["strong_width_change_5d_pp"]<=-PARAMS["narrowing_pp"])&(out["gap_change_5d_pp"]>0)
+        out["broad_weakness_watch"]=out["positive_5d_board_pct"].le(20)&out["median_5d_pct"].lt(0)&out["strong_board_pct"].le(10)
+        out["collapse_watch"]=out["broad_weakness_watch"]&out["strong_width_change_5d_pp"].le(-PARAMS["narrowing_pp"])
+        out["breadth_risk_state"]=np.select([out["collapse_watch"],out["broad_weakness_watch"],out["narrowing_watch"]],
+            ["广泛强势瓦解","广泛弱势","头部集中/收窄"],default="未触发上述风险")
+        out["collapse_watch"]=out["collapse_watch"].astype("boolean").where(out["strong_width_change_5d_pp"].notna())
         out["defensive_rotation_watch"]=out["defensive_share_change_5d_pp"].ge(10)&out["benchmark_5d_pct"].lt(0)
         out["expansion_watch"]=out["strong_width_change_5d_pp"].ge(10)&out["positive_5d_board_pct"].ge(60)
         out["narrowing_watch"]=out["narrowing_watch"].astype("boolean").where(out["strong_width_change_5d_pp"].notna() & out["gap_change_5d_pp"].notna())
         out["defensive_rotation_watch"]=out["defensive_rotation_watch"].astype("boolean").where(out["defensive_share_change_5d_pp"].notna() & out["benchmark_5d_pct"].notna())
         out["expansion_watch"]=out["expansion_watch"].astype("boolean").where(out["strong_width_change_5d_pp"].notna())
         out["signal_quality"]=np.where(out["quality"].str.startswith("样本可比") & out["benchmark_5d_pct"].notna(),"研究可用/非全A个股广度","仅样本描述，不产生市场提示")
-        for c in ("narrowing_watch","defensive_rotation_watch","expansion_watch"):
+        for c in ("narrowing_watch","defensive_rotation_watch","expansion_watch","broad_weakness_watch","collapse_watch"):
             out[c]=out[c].astype("boolean").where(out["signal_quality"].str.startswith("研究可用"))
+        out.loc[~out["signal_quality"].str.startswith("研究可用"),"breadth_risk_state"]="数据不足/不判断"
     return out,pd.DataFrame(behavior)
 
 def stock_code(value):
@@ -302,12 +310,13 @@ def enrich_v4(scored,boards,histories,market,day,provider,stock_budget=400,board
     out["mainline_nature"]=out["index_behavior"].fillna("性质未确认")
     if stock_budget<=0 or not selected: return out,summary
     deadline=time.monotonic()+time_budget
+    membership_deadline=deadline-min(60,max(0,time_budget/4))
     maps={}; cache={}; attempted=set()
     for idx in selected:
-        if time.monotonic()>=deadline:
-            out.at[idx,"member_error"]="本轮时间预算已用完"; continue
+        if time.monotonic()>=membership_deadline:
+            out.at[idx,"member_error"]="成分目录预算已用完"; continue
         try:
-            codes,source=membership(provider,out.loc[idx],deadline)
+            codes,source=membership(provider,out.loc[idx],membership_deadline)
             out.at[idx,"member_mapping_basis"]=source+"；当前名单回溯日线，非历史成分存档"
             out.at[idx,"member_count"]=len(codes)
             if len(codes)>stock_budget:
@@ -315,7 +324,8 @@ def enrich_v4(scored,boards,histories,market,day,provider,stock_budget=400,board
             maps[idx]=codes
         except Exception as exc:
             out.at[idx,"member_error"]=str(exc)
-    if not maps: return out,summary
+    # Market breadth can be sampled independently even if every member endpoint fails.
+    if not maps and stock_budget<=0: return out,summary
     if time.monotonic()>=deadline:
         out.loc[list(maps),"member_error"]="本轮时间预算已用完，未获取日线"
         return out,summary

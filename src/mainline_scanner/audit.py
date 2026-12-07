@@ -109,6 +109,8 @@ def build_completeness_audit(
             h = history.copy()
             dates = pd.to_datetime(h["date"], errors="coerce").dropna().sort_values()
             record["history_rows"] = len(h)
+            for field in ("行情获取路径","供应商目录代码","供应商指数代码"):
+                record[field]=str(h[field].dropna().iloc[-1]) if field in h and h[field].notna().any() else ""
             if "data_source" in h and h["data_source"].notna().any():
                 record["history_source"] = str(h["data_source"].dropna().iloc[-1])
             if "constituent_count" in h:

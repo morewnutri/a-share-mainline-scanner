@@ -155,3 +155,35 @@ def test_market_sample_uses_one_day_and_keeps_rng_order(monkeypatch):
     assert result["market_sample_attempted"]==80
     assert result["market_breadth_value"]==1
     assert cache=={}
+
+
+def test_persistence_distinguishes_start_follow_through_and_giveback():
+    from mainline_scanner.market_structure import persistence_evidence
+    days=sessions_to(DAY,42)
+    base=np.resize(np.array([.002,-.002]),42)
+    base[-4:]=[.05,.01,.01,.01]
+    boards=pd.DataFrame({"kind":["concept"]*2,"code":["a","b"]})
+    m=pd.DataFrame({"date":days,"benchmark_close":100.})
+    h={}
+    for code in ("a","b"):
+        rr=base.copy()
+        if code=="b": rr[-3:]=[-.04,-.01,0.]
+        h[("concept",code)]=pd.DataFrame({"date":days,"close":100*np.cumprod(1+rr),"amount":100.,"data_source":"原始"})
+    out=persistence_evidence(boards,h,m,DAY).set_index("code")
+    assert out.loc["a","persistence_state"]=="延续证据较强"
+    assert out.loc["b","persistence_state"]=="回吐警惕"
+    assert out.loc["a","burst_age"]==3
+    assert out.loc["b","burst_age"]==3
+    # History after as_of does not change a prior observation.
+    day0=days[-4]
+    extra=sessions_to(day0,42)
+    for k,f in h.items():
+        pre=extra[~extra.isin(days)]
+        h[k]=pd.concat([pd.DataFrame({"date":pre,"close":[100.]*len(pre),"amount":100.,"data_source":"原始"}),f],ignore_index=True)
+    m=pd.DataFrame({"date":extra.union(days),"benchmark_close":100.})
+    start=persistence_evidence(boards,h,m,day0).set_index("code")
+    assert start.loc["a","persistence_state"]=="启动当日/待验证"
+    assert pd.isna(start.loc["a","follow_excess_pp"])
+    assert start.loc["a","burst_age"]==0
+    no_benchmark=persistence_evidence(boards,h,pd.DataFrame(),DAY)
+    assert no_benchmark["persistence_state"].eq("日线/基准不足").all()

@@ -14,6 +14,9 @@ WORKERS = 2
 LOOKBACK_CALENDAR_DAYS = 150
 ROTATION_REPLAY = True
 ROTATION_REPLAY_DAYS = 40
+V4_STOCK_BUDGET = 400
+V4_BOARD_BUDGET = 20
+V4_TIME_BUDGET = 240
 RUN_TESTS = True
 PRINT_CALCULATION_SOURCE = True
 MARKET_REGIME_FILE = Path("/content/a_share_risk_v22/output/market_regime.json")
@@ -41,7 +44,8 @@ def readable_table(frame):
             "market_confirmation_rank_score":"市场确认排名分","exhaustion_rank_score":"退潮排名分",
             "audit_status":"数据状态","fetch_error":"取数失败原因","in_final_scoring":"是否参与评分",
             "history_end":"日线截止日","history_rows":"日线数","scan_target":"目标数","final_scored":"成功评分数",
-            "target_coverage_pct":"覆盖率%","omitted_from_scoring":"遗漏数"}
+            "target_coverage_pct":"覆盖率%","omitted_from_scoring":"遗漏数",
+            "mainline_nature":"主线性质","index_behavior":"防御行为","member_type":"成分结构","member_error":"成分核查失败原因","member_mapping_basis":"成分口径","member_coverage":"成分覆盖率(0-1)","valid_members":"有效成分数","member_count":"名单数量","member_breadth_1d":"当日上涨比例(0-1)","member_breadth_5d":"5日上涨比例(0-1)","member_breadth_change_pp":"广度变化pp","relative_breadth_1d":"相对广度(0-1)","core_codes":"前期核心股代码","core_return5_pct":"核心股5日收益%","core_premium_pp":"核心股溢价pp","core_persistence":"核心持续性(0-1)","core_amount_share_change":"核心成交占比变化(0-1)","beta60":"60日贝塔","vol_ratio60":"60日波动比","strong_board_pct":"强势板块比例%","positive_board_pct":"上涨板块比例%","strong_width_change_5d_pp":"强势宽度5日变化pp","defensive_share_of_outperformers_pct":"跑赢板块中防御比例%","narrowing_watch":"收窄观察","defensive_rotation_watch":"防御轮动观察","quality":"覆盖质量","signal_quality":"提示可信度","leader_retention_pct":"领先集合留存%","top_decile_gap_pp":"头部与中位数差pp","date":"交易日"}
     table=frame.rename(columns=labels).to_html(index=False,escape=True,na_rep="—",float_format=lambda v:f"{v:.3f}",classes="ashare-table",border=0)
     return """<style>
     .ashare-readable {background:#ffffff !important;color:#172033 !important;color-scheme:light;max-width:100%;max-height:560px;overflow:auto;border:1px solid #cbd5e1;border-radius:8px;margin:8px 0 18px}
@@ -88,7 +92,7 @@ def main() -> None:
         "from io import BytesIO; fig=plt.figure(); fig.savefig(BytesIO(),format='png'); plt.close(fig); "
         "print('CLI import and Agg PNG rendering: OK',flush=True)"],cwd=repo_root,check=True,env=env)
     if RUN_TESTS:
-        subprocess.run([str(py),"-m","pytest","-q","tests/test_analysis.py","tests/test_research.py","tests/test_snapshot_store.py","tests/test_quant_v2_regressions.py","tests/test_rotation_v3.py","tests/test_colab_runners.py"],cwd=repo_root,check=True,env=env)
+        subprocess.run([str(py),"-m","pytest","-q","tests/test_analysis.py","tests/test_research.py","tests/test_snapshot_store.py","tests/test_quant_v2_regressions.py","tests/test_rotation_v3.py","tests/test_colab_runners.py","tests/test_market_structure.py"],cwd=repo_root,check=True,env=env)
 
     # Matplotlib 可能命中一个“声明支持中文但字形不完整”的字体；按文件绝对路径注册。
     font_candidates = [
@@ -140,6 +144,7 @@ def main() -> None:
     ]
     if REFRESH:
         command.append("--refresh")
+    command.extend(["--v4-stock-budget",str(V4_STOCK_BUDGET),"--v4-board-budget",str(V4_BOARD_BUDGET),"--v4-time-budget",str(V4_TIME_BUDGET)])
     if ROTATION_REPLAY:
         command.extend(["--rotation-replay","--rotation-replay-days",str(ROTATION_REPLAY_DAYS)])
     if SCAN_ALL_SOURCE_BOARDS:
@@ -149,7 +154,7 @@ def main() -> None:
     else:
         print("全A市场日线文件缺失：自动尝试独立沪深300基准；全A真实成交占比仍缺失。")
     env["A_SHARE_CHINESE_FONT_PATH"]=str(chinese_font)
-    for filename in ("板块完整评分.csv","板块20日回放.csv","新主线客观验证汇总.csv","新主线客观验证明细.csv","实际计算函数.txt","新主线计算权重.csv","新主线参数.csv","退潮风险权重.csv","新主线决策明细.csv","历史回放错误.txt","研究候选池.csv","主题重叠分组.csv","主题重叠证据.csv","关注主题覆盖审计.csv","板块实际强势排名.csv"):
+    for filename in ("板块完整评分.csv","板块20日回放.csv","新主线客观验证汇总.csv","新主线客观验证明细.csv","实际计算函数.txt","新主线计算权重.csv","新主线参数.csv","退潮风险权重.csv","新主线决策明细.csv","历史回放错误.txt","研究候选池.csv","主题重叠分组.csv","主题重叠证据.csv","关注主题覆盖审计.csv","板块实际强势排名.csv","主线性质及核心股.csv","市场结构20日回放.csv","market_structure_feedback.json","V4结构错误.txt","V4结构参数.csv"):
         (output_dir/filename).unlink(missing_ok=True)
     scan_result = subprocess.run(command, cwd=repo_root, text=True, capture_output=True,env=env)
     (output_dir/"运行日志.txt").write_text(scan_result.stdout+"\n--- stderr ---\n"+scan_result.stderr,encoding="utf-8")
@@ -173,7 +178,26 @@ def main() -> None:
     import pandas as pd
 
     scored = pd.read_csv(score_file,dtype={"code":"string"})
-    display(Markdown("## V3 数据口径与市场风险约束"))
+    display(Markdown("## V4 数据口径与市场风险约束"))
+    if (output_dir/"V4结构错误.txt").is_file():
+        display(Markdown("**V4结构层失败，以下仅V3数据有效。**"))
+        print((output_dir/"V4结构错误.txt").read_text(encoding="utf-8"))
+    for file,title in [("市场结构20日回放.csv","市场结构：20日扩散/收窄与防御性轮动"),("主线性质及核心股.csv","主线性质：全面扩散、核心抱团、防御性"),("V4结构参数.csv","V4结构模型规则参数")]:
+        p=output_dir/file
+        if not p.is_file(): continue
+        display(Markdown("## "+title))
+        try:
+            table=pd.read_csv(p,dtype={"code":"string"})
+            if file=="主线性质及核心股.csv":
+                for nature in ("全面扩散候选","核心抱团候选","防御性相对强势候选"):
+                    display(Markdown("### "+nature))
+                    subset=table[table["mainline_nature"].eq(nature)]
+                    display(subset.head(20))
+                display(Markdown("### 成分核查明细（含失败，非全市场）"))
+                display(table[table["member_mapping_basis"].notna() | table["member_error"].notna()].head(30))
+            else: display(table)
+        except pd.errors.EmptyDataError: print("本次没有可用数据")
+    display(Markdown("结构反馈为收盘研究：样本覆盖不足时不输出有效预警；抽样广度不等于全A；不会自动改变仓位。"))
     audit_file=output_dir/"数据完整性审计.xlsx"
     if audit_file.is_file():
         coverage=pd.read_excel(audit_file,sheet_name="汇总")

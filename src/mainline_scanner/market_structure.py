@@ -533,3 +533,65 @@ def apply_coverage_scope(scored,boards):
     verified=out.get("member_type",pd.Series("",index=out.index)).isin(["全面扩散候选","核心抱团候选","未确认进攻性质"])
     out["mainline_confirmation_scope"]=np.select([limited,verified],["覆盖不足/不可确认全类别","指数级/当前成分已核查"],default="指数级/成分广度未核实")
     return out
+
+
+PERSISTENCE_PARAMS={"lookback_sessions":10,"baseline_sessions":20,"burst_sigma":1.5,
+                    "quiet_sessions":3,"min_followup_sessions":2,"gain_retained_min":.5}
+
+def persistence_evidence(scored,histories,market,day):
+    """Independent dated index evidence, not a probability or a change to scoring.
+    A burst is a positive day exceeding its prior volatility and benchmark.
+    Follow-up begins on the NEXT day. No future observations or current stock memberships.
+    """
+    out=scored.copy()
+    days=sessions_to(day,42)
+    benchmark=pd.Series(np.nan,index=days)
+    if not market.empty and {"date","benchmark_close"}.issubset(market):
+        m=market.copy(); m["date"]=pd.to_datetime(m["date"]).dt.normalize()
+        if not m["date"].duplicated().any():
+            benchmark=pd.to_numeric(m.set_index("date")["benchmark_close"],errors="coerce").reindex(days)
+    br=benchmark.pct_change(fill_method=None)*100
+    records=[]
+    for row in out.itertuples():
+        key=(str(row.kind),str(row.code))
+        h=histories.get(key)
+        z={"kind":key[0],"code":key[1],"persistence_state":"日线/基准不足"}
+        records.append(z)
+        if h is None or h.empty: continue
+        sources=h["data_source"].dropna().astype(str).unique() if "data_source" in h else []
+        if len(sources)!=1 or "合成" in sources[0]: continue
+        dates=pd.to_datetime(h["date"],errors="coerce").dt.normalize()
+        if dates.duplicated().any(): continue
+        p=pd.Series(pd.to_numeric(h["close"],errors="coerce").values,index=dates).reindex(days)
+        if not np.isfinite(p).all() or (p<=0).any() or not np.isfinite(benchmark).all() or (benchmark<=0).any(): continue
+        ret=p.pct_change(fill_method=None)*100
+        excess=ret-br
+        sigma=ret.shift(1).rolling(PERSISTENCE_PARAMS["baseline_sessions"]).std()
+        burst=(ret>0)&(excess>0)&(ret>=PERSISTENCE_PARAMS["burst_sigma"]*sigma)&(sigma>0)
+        quiet=PERSISTENCE_PARAMS["quiet_sessions"]
+        onset=burst&~burst.shift(1,fill_value=False).rolling(quiet,min_periods=quiet).max().fillna(1).astype(bool)
+        events=onset.iloc[-PERSISTENCE_PARAMS["lookback_sessions"]:]
+        z.update(persistence_state="近期未见独立启动",excess_days5=int((excess.iloc[-5:]>0).sum()),
+                 positive_days5=int((ret.iloc[-5:]>0).sum()))
+        if not events.any(): continue
+        # Earliest onset in the recent window: later spikes do not reset observation age.
+        t=events.index[events][0]; i=days.get_loc(t); age=len(days)-1-i
+        base=p.iloc[i-1]; peak=p.iloc[i:].max()
+        gain=(p.iloc[-1]-base)/(p.iloc[i]-base)
+        follow=(p.iloc[-1]/p.iloc[i]-benchmark.iloc[-1]/benchmark.iloc[i])*100 if age else np.nan
+        follow_days=int((excess.iloc[i+1:]>0).sum()) if age else 0
+        activity=np.nan
+        if "amount" in h:
+            a=pd.Series(pd.to_numeric(h["amount"],errors="coerce").values,index=dates).reindex(days)
+            prev=a.iloc[i-20:i]
+            if len(prev)==20 and prev.notna().all() and (prev>0).all() and a.iloc[i]>0:
+                activity=float(a.iloc[i]/prev.median())
+        state="启动当日/待验证" if age==0 else "回吐警惕" if gain<PERSISTENCE_PARAMS["gain_retained_min"] else "延续待验证"
+        if age>=PERSISTENCE_PARAMS["min_followup_sessions"] and gain>=PERSISTENCE_PARAMS["gain_retained_min"] and follow>0 and follow_days>=int(np.ceil(age/2)):
+            state="延续证据较强"
+        z.update(persistence_state=state,burst_date=t.date().isoformat(),burst_age=age,
+                 burst_return_pct=float(ret.loc[t]),burst_amount_ratio=activity,
+                 follow_excess_pp=follow,follow_excess_days=follow_days,
+                 burst_gain_retained=float(gain),post_peak_drawdown_pct=float((p.iloc[-1]/peak-1)*100))
+    if not records: return out
+    return out.merge(pd.DataFrame(records),on=["kind","code"],how="left",validate="one_to_one")

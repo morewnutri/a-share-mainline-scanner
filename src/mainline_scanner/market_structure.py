@@ -77,7 +77,7 @@ def index_structure(panel,benchmark,boards,replay_days=20):
             retention=len(leaders & previous_leaders)/len(previous_leaders) if leaders is not None and previous_leaders else np.nan
             previous_leaders=leaders
             sample=r.loc[:day].tail(60); bm=br.loc[:day].tail(60)
-            defensive_count=defensive_share=np.nan
+            defensive_count=defensive_share=outperform_count=np.nan
             if len(bm.dropna())>=40 and bm.var()>0 and (bm<0).sum()>=10 and pd.notna(b5.loc[day]):
                 beta=sample.apply(lambda v:v.cov(bm))/bm.var()
                 vr=sample.std()/bm.std()
@@ -85,13 +85,14 @@ def index_structure(panel,benchmark,boards,replay_days=20):
                 defensive=(beta.between(0,PARAMS["defensive_beta"]))&(vr<=PARAMS["defensive_vol_ratio"])&(down.mean()>0)&((down>0).mean()>=.6)&(rs>0)
                 defensive_count=int(defensive.sum())
                 outperform=(rs>0)
+                outperform_count=int(outperform.sum())
                 defensive_share=float((defensive & outperform).sum()/outperform.sum()*100) if outperform.any() else np.nan
             rows.append({"date":day.date().isoformat(),"kind":kind,"target_count":total,"matched_count":n,
                          "coverage":coverage,"quality":quality,"positive_board_pct":float((ret>0).mean()*100),
                          "positive_5d_board_pct":float((five>0).mean()*100),"median_5d_pct":float(five.median()),
                          "strong_board_pct":float(strong.mean()*100) if strong is not None else np.nan,
                          "top_decile_gap_pp":float(top.mean()-five.median()),"benchmark_5d_pct":b5.loc[day],
-                         "leader_retention_pct":retention*100,"defensive_count":defensive_count,"defensive_share_of_outperformers_pct":defensive_share})
+                         "leader_retention_pct":retention*100,"defensive_count":defensive_count,"outperform_count":outperform_count,"defensive_share_all_boards_pct":defensive_count/n*100,"defensive_share_of_outperformers_pct":defensive_share})
         for key in keys:
             rr=r[key].tail(60); bm=br.tail(60)
             pair=pd.concat([rr,bm],axis=1).dropna()
@@ -114,6 +115,7 @@ def index_structure(panel,benchmark,boards,replay_days=20):
         out["strong_width_change_5d_pp"]=out.groupby("kind")["strong_board_pct"].diff(5)
         out["gap_change_5d_pp"]=out.groupby("kind")["top_decile_gap_pp"].diff(5)
         out["defensive_share_change_5d_pp"]=out.groupby("kind")["defensive_share_of_outperformers_pct"].diff(5)
+        out["defensive_count_change_5d"]=out.groupby("kind")["defensive_count"].diff(5)
         # Separate concentration from broad loss of participation. Falling head premium
         # cannot negate a broad collapse. Level and change are independent evidence.
         out["narrowing_watch"]=(out["strong_width_change_5d_pp"]<=-PARAMS["narrowing_pp"])&(out["gap_change_5d_pp"]>0)
@@ -122,15 +124,21 @@ def index_structure(panel,benchmark,boards,replay_days=20):
         out["breadth_risk_state"]=np.select([out["collapse_watch"],out["broad_weakness_watch"],out["narrowing_watch"]],
             ["广泛强势瓦解","广泛弱势","头部集中/收窄"],default="未触发上述风险")
         out["collapse_watch"]=out["collapse_watch"].astype("boolean").where(out["strong_width_change_5d_pp"].notna())
-        out["defensive_rotation_watch"]=out["defensive_share_change_5d_pp"].ge(10)&out["benchmark_5d_pct"].lt(0)
+        # A shrinking denominator alone does not establish defensive rotation.
+        out["defensive_rotation_legacy_watch"]=out["defensive_share_change_5d_pp"].ge(10)&out["benchmark_5d_pct"].lt(0)
+        out["defensive_rotation_watch"]=out["defensive_rotation_legacy_watch"]&out["defensive_count_change_5d"].gt(0)
         out["expansion_watch"]=out["strong_width_change_5d_pp"].ge(10)&out["positive_5d_board_pct"].ge(60)
         out["narrowing_watch"]=out["narrowing_watch"].astype("boolean").where(out["strong_width_change_5d_pp"].notna() & out["gap_change_5d_pp"].notna())
         out["defensive_rotation_watch"]=out["defensive_rotation_watch"].astype("boolean").where(out["defensive_share_change_5d_pp"].notna() & out["benchmark_5d_pct"].notna())
         out["expansion_watch"]=out["expansion_watch"].astype("boolean").where(out["strong_width_change_5d_pp"].notna())
         out["signal_quality"]=np.where(out["quality"].str.startswith("样本可比") & out["benchmark_5d_pct"].notna(),"研究可用/非全A个股广度","仅样本描述，不产生市场提示")
-        for c in ("narrowing_watch","defensive_rotation_watch","expansion_watch","broad_weakness_watch","collapse_watch"):
+        for c in ("narrowing_watch","defensive_rotation_watch","defensive_rotation_legacy_watch","expansion_watch","broad_weakness_watch","collapse_watch"):
             out[c]=out[c].astype("boolean").where(out["signal_quality"].str.startswith("研究可用"))
         out.loc[~out["signal_quality"].str.startswith("研究可用"),"breadth_risk_state"]="数据不足/不判断"
+        # Distinguish a persistent condition from its onset; unknown preceding days do not count as a transition.
+        for col in ("collapse_watch","narrowing_watch","broad_weakness_watch"):
+            previous=out.groupby("kind")[col].shift(1)
+            out[col.replace("_watch","_onset")]=(out[col]&~previous).where(out[col].notna()&previous.notna())
     return out,pd.DataFrame(behavior)
 
 def validate_structure(summary,benchmark,horizon=5):
@@ -156,13 +164,15 @@ def validate_structure(summary,benchmark,horizon=5):
             # Compare on identical eligible days. A future closing decline of two
             # preceding daily standard deviations is independent of board labels.
             event=float(future.min()/px.iloc[i]-1)<=-PARAMS["forward_sigma"]*float(vol.iloc[i])
-            samples.append((event,bool(old),bool(old or collapse or row["broad_weakness_watch"])))
-        for label,col in (("原收窄",1),("收窄+瓦解+广泛弱势",2)):
+            samples.append((event,bool(old),bool(old or collapse or row["broad_weakness_watch"]),bool(old or collapse),True))
+        for label,col in (("原收窄",1),("收窄+瓦解+广泛弱势",2),("收窄+瓦解（不含持续弱势）",3),("每日预警基准",4)):
             n=len(samples); events=sum(x[0] for x in samples); alerts=sum(x[col] for x in samples)
             tp=sum(x[0] and x[col] for x in samples)
             result.append({"kind":kind,"model":label,"eligible_days":n,"risk_days":events,
                            "alert_days":alerts,"correct_alert_days":tp,"false_alert_days":alerts-tp,
                            "precision":tp/alerts if alerts else None,"recall":tp/events if events else None,
+                           "false_positive_rate":(alerts-tp)/(n-events) if n>events else None,
+                           "alert_rate":alerts/n if n else None,
                            "risk_base_rate":events/n if n else None,"horizon":horizon})
     return result
 
@@ -258,7 +268,8 @@ def membership(provider,row,deadline=None):
             return result
         except Exception as exc:
             errors.append(str(exc))
-    if namespace in getattr(provider,"_v4_member_denied",set()):
+    route=(namespace,str(row["kind"]))
+    if route in getattr(provider,"_v4_member_denied",set()):
         raise ValueError("供应商成分访问已拒绝，本轮停止重复请求；"+";".join(errors))
     try:
         result=_public_membership(provider,row,deadline)
@@ -268,7 +279,7 @@ def membership(provider,row,deadline=None):
         status=getattr(getattr(exc,"response",None),"status_code",None)
         if status in (401,403):
             if not hasattr(provider,"_v4_member_denied"): provider._v4_member_denied=set()
-            provider._v4_member_denied.add(namespace)
+            provider._v4_member_denied.add(route)
         raise ValueError(";".join(errors+[str(exc)])) from exc
 
 
@@ -363,19 +374,21 @@ def sample_market_breadth(bs,day,days,deadline,size=80,licensed=None):
             authorized_error=str(exc)
             LOG.warning("授权市场广度不可用，继续免费抽样: %s",exc)
     rng=np.random.default_rng(2026)
-    sample=sorted(rng.choice(universe,size=min(size,len(universe)),replace=False))
-    valid=[]; cache={}
+    # The RNG order is intentional: a timeout must not favor low ticker numbers.
+    sample=list(rng.choice(universe,size=min(size,len(universe)),replace=False))
+    valid=[]; cache={}; attempted=0
+    today=days[-1:]
     for c in sample:
         if time.monotonic()>=deadline: break
         try:
-            h=stock_history(bs,c,days)
-            if h is not None:
-                cache[c]=h
-                if pd.notna(h["return_pct"].iloc[-1]): valid.append(float(h["return_pct"].iloc[-1]))
+            attempted+=1
+            h=stock_history(bs,c,today)
+            if h is not None and pd.notna(h["return_pct"].iloc[-1]):
+                valid.append(float(h["return_pct"].iloc[-1]))
         except Exception as exc: LOG.warning("市场抽样失败 %s: %s",c,exc)
     coverage=len(valid)/len(sample) if len(sample) else 0.
     value=float(np.mean(np.array(valid)>0)) if coverage>=.8 and len(valid)>=60 else np.nan
-    return {"market_breadth_value":value,"market_breadth_basis":"沪深随机样本估计/非全A","market_sample_breadth":value,"market_sample_valid":len(valid),"market_sample_target":len(sample),"market_sample_coverage":coverage,"market_sample_universe":len(universe),"market_authorized_error":authorized_error},cache
+    return {"market_breadth_value":value,"market_breadth_basis":"沪深随机样本估计/非全A","market_sample_breadth":value,"market_sample_valid":len(valid),"market_sample_attempted":attempted,"market_sample_target":len(sample),"market_sample_coverage":coverage,"market_sample_universe":len(universe),"market_authorized_error":authorized_error},cache
 
 
 def enrich_v4(scored,boards,histories,market,day,provider,stock_budget=400,board_budget=20,time_budget=240):
@@ -442,7 +455,7 @@ def enrich_v4(scored,boards,histories,market,day,provider,stock_budget=400,board
                 breadth=float(row["market_breadth"].iloc[0]); sample_info={"market_breadth_basis":"外部全市场文件/覆盖率>=90%"}
         if not np.isfinite(breadth):
             try:
-                sample_info,sample_cache=sample_market_breadth(bs,day,days,min(deadline,time.monotonic()+90),licensed=getattr(provider,"licensed_ths",None))
+                sample_info,sample_cache=sample_market_breadth(bs,day,days,min(deadline,time.monotonic()+(120 if maps else 180)),licensed=getattr(provider,"licensed_ths",None))
                 breadth=sample_info["market_breadth_value"]
                 cache.update(sample_cache)
             except Exception as exc:

@@ -5,7 +5,6 @@ import logging
 import re
 import threading
 import time
-import warnings
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -14,7 +13,8 @@ from typing import Iterable
 
 import pandas as pd
 import requests
-from urllib3.exceptions import InsecureRequestWarning
+from .trading_calendar import expected_close_session
+from .licensed_data import LicensedTHS
 from tenacity import retry, stop_after_attempt, wait_exponential
 from tqdm import tqdm
 
@@ -81,10 +81,14 @@ class EastmoneyAkshareProvider:
         self._eastmoney_history_available: bool | None = None
         self._fallback_lock = threading.Lock()
         self._ths_maps: dict[str, dict[str, str]] = {}
+        self._ths_only_keys: set[tuple[str,str]] = set()
         self._ths_catalogs: dict[str, dict[str, str]] = {}
+        self._ths_index_ids: dict[tuple[str,str],str] = {}
+        self._sw_unavailable_reason = None
         self._sw_map: dict[str, str] = {}
         self._sw_history_lock = threading.Lock()
         self._baostock_provider = None
+        self.licensed_ths = LicensedTHS()
 
     def _fresh(self, path: Path, ttl: timedelta | None = None) -> bool:
         if self.refresh or not path.exists():
@@ -163,6 +167,8 @@ class EastmoneyAkshareProvider:
                 columns = ["日期", "开盘", "收盘", "最高", "最低", "成交量", "成交额", "振幅", "涨跌幅", "涨跌额", "换手率"]
                 result = pd.DataFrame([line.split(",") for line in lines], columns=columns)
                 result["数据源"] = "东方财富"
+                if not self._raw_has_expected_session(result,end):
+                    raise ValueError("此域名没有预期收盘日，继续尝试其他域名")
                 return result
             except Exception as exc:
                 last_error = exc
@@ -186,26 +192,37 @@ class EastmoneyAkshareProvider:
             from bs4 import BeautifulSoup
 
             headers = {"User-Agent": "Mozilla/5.0", "Referer": "https://q.10jqka.com.cn/"}
-            url = "https://q.10jqka.com.cn/thshy/" if kind == "industry" else "https://q.10jqka.com.cn/gn/detail/code/307822/"
-            response = requests.get(url, headers=headers, timeout=20)
-            response.raise_for_status()
-            soup = BeautifulSoup(response.text, features="lxml")
-            container = soup.find("div", attrs={"class": "cate_inner"})
+            url = "https://q.10jqka.com.cn/thshy/" if kind == "industry" else "https://q.10jqka.com.cn/gn/"
             mapping: dict[str, str] = {}
-            if container is not None:
+            try:
+                response = requests.get(url, headers=headers, timeout=20)
+                response.raise_for_status()
+                soup = BeautifulSoup(response.text, features="lxml")
+                containers = soup.find_all("div", attrs={"class": "cate_inner"})
+            except Exception as exc:
+                LOG.warning("同花顺网页目录失败，继续尝试独立目录接口: %s", exc)
+                containers = []
+            for container in containers:
                 for item in container.find_all("a"):
                     href = item.get("href", "")
-                    match = re.search(r"/code/(\d+)/", href)
+                    match = re.search(r"/code/(\d+)(?:/|$)", href)
                     if match and item.get_text(strip=True):
                         mapping[item.get_text(strip=True)] = match.group(1)
-            if kind == "concept":
+            if kind in ("concept","industry"):
                 try:
-                    extra = self.ak.stock_board_concept_name_ths()
+                    fn = self.ak.stock_board_concept_name_ths if kind == "concept" else self.ak.stock_board_industry_name_ths
+                    extra = fn()
                     if {"name", "code"}.issubset(extra.columns):
-                        mapping.update(dict(zip(extra["name"].astype(str), extra["code"].astype(str))))
+                        for n,c in zip(extra["name"].astype(str),extra["code"].astype(str)):
+                            mapping.setdefault(n,c)
                 except Exception as exc:
                     LOG.warning("同花顺新增概念目录补充失败，使用静态目录: %s", exc)
-            normalized = {self._normalize_board_name(name): code for name, code in mapping.items()}
+            if not mapping:
+                raise RuntimeError(f"同花顺 {kind} 目录无有效映射")
+            candidates: dict[str,set[str]] = {}
+            for name, code in mapping.items():
+                candidates.setdefault(self._normalize_board_name(name),set()).add(str(code))
+            normalized = {name:next(iter(codes)) for name,codes in candidates.items() if len(codes)==1}
             self._ths_maps[kind] = normalized
             self._ths_catalogs[kind] = mapping
             LOG.info("同花顺备用目录已加载: %s %d 个", kind, len(normalized))
@@ -221,15 +238,49 @@ class EastmoneyAkshareProvider:
                 for name, code in catalog.items()]
         return pd.DataFrame(rows).drop_duplicates("板块代码").reset_index(drop=True)
 
+    @staticmethod
+    def _actual_end(raw):
+        col=_find_col(raw.columns,"日期","date")
+        dates=_parse_market_dates(raw[col]).dropna() if col else pd.Series(dtype="datetime64[ns]")
+        return str(dates.max().date()) if not dates.empty else "无有效日期"
+
     def _ths_history(self, kind: str, name: str, start: str, end: str) -> pd.DataFrame:
-        """同花顺板块指数日线备用源。"""
+        """Use the direct endpoint first, then the maintained AKShare adapter."""
+        try:
+            result=self._ths_history_direct(kind,name,start,end)
+            if not self._raw_has_expected_session(result,end):
+                raise ValueError(f"同花顺直连缺少预期收盘交易日，实际截止={self._actual_end(result)}，预期={end}")
+            return result
+        except LookupError:
+            raise  # never guess a different concept by fuzzy matching
+        except Exception as direct_error:
+            catalog=self._ths_catalogs.get(kind,{})
+            names=[n for n in catalog if self._normalize_board_name(n)==self._normalize_board_name(name)]
+            exact=name if name in catalog else (names[0] if len(names)==1 else None)
+            if exact is None:
+                raise RuntimeError(f"同花顺直连失败且无唯一目录名称: {direct_error}") from direct_error
+            try:
+                fn=self.ak.stock_board_concept_index_ths if kind=="concept" else self.ak.stock_board_industry_index_ths
+                result=fn(symbol=exact,start_date=start,end_date=end).copy()
+                if not self._raw_has_expected_session(result,end):
+                    raise ValueError(f"AKShare同花顺缺少预期收盘交易日，实际截止={self._actual_end(result)}，预期={end}")
+                result["数据源"]="同花顺"
+                result["行情获取路径"]="AKShare同花顺指数接口"
+                LOG.info("%s 同花顺直连失败，AKShare指数接口成功",name)
+                return result
+            except Exception as adapter_error:
+                raise RuntimeError(f"同花顺直连失败: {direct_error}; AKShare同花顺失败: {adapter_error}") from adapter_error
+
+    def _ths_history_direct(self, kind: str, name: str, start: str, end: str) -> pd.DataFrame:
+        """同花顺板块指数日线直连。"""
         from bs4 import BeautifulSoup
 
         mapping = self._load_ths_map(kind)
         normalized_name = self._normalize_board_name(name)
-        if normalized_name not in mapping:
-            raise LookupError(f"同花顺无同名板块: {name}")
-        outer_code = mapping[normalized_name]
+        exact = getattr(self,"_ths_catalogs",{}).get(kind,{}).get(str(name))
+        if exact is None and normalized_name not in mapping:
+            raise LookupError(f"同花顺无唯一同名板块: {name}")
+        outer_code = exact if exact is not None else mapping[normalized_name]
         headers = {"User-Agent": "Mozilla/5.0", "Referer": "https://q.10jqka.com.cn/"}
         inner_code = outer_code
         if kind == "concept":
@@ -237,30 +288,69 @@ class EastmoneyAkshareProvider:
             detail = requests.get(detail_url, headers=headers, timeout=20)
             detail.raise_for_status()
             node = BeautifulSoup(detail.text, features="lxml").find("input", attrs={"id": "clid"})
-            if node is not None and node.get("value"):
-                inner_code = str(node["value"])
+            if node is None or not str(node.get("value","")).isdigit():
+                raise ValueError(f"同花顺概念网页未返回可信指数代码: {name}/{outer_code}")
+            inner_code = str(node["value"])
+        if not hasattr(self,"_ths_index_ids"): self._ths_index_ids={}
+        self._ths_index_ids[(kind,name)]=inner_code
 
         rows: list[list[str]] = []
+        annual_error=""
         for year in range(int(start[:4]), int(end[:4]) + 1):
             url = f"https://d.10jqka.com.cn/v4/line/bk_{inner_code}/01/{year}.js"
-            response = requests.get(url, headers=headers, timeout=20)
-            response.raise_for_status()
-            text = response.text
-            left, right = text.find("{"), text.rfind("}")
-            if left < 0 or right <= left:
-                continue
-            payload = json.loads(text[left : right + 1])
-            for line in str(payload.get("data", "")).split(";"):
-                values = line.split(",")
-                if len(values) >= 7:
-                    rows.append(values[:7])
-        if not rows:
+            try:
+                response = requests.get(url, headers=headers, timeout=20)
+                response.raise_for_status()
+                text = response.text
+                left, right = text.find("{"), text.rfind("}")
+                if left < 0 or right <= left:
+                    continue
+                payload = json.loads(text[left : right + 1])
+                for line in str(payload.get("data", "")).split(";"):
+                    values = line.split(",")
+                    if len(values) >= 7:
+                        rows.append(values[:7])
+            except Exception as exc:
+                if getattr(getattr(exc,"response",None),"status_code",None) in (401,403):
+                    raise
+                annual_error=str(exc)
+                break
+        columns=["日期","开盘","最高","最低","收盘","成交量","成交额"]
+        result=pd.DataFrame(rows,columns=columns)
+        route="同花顺年度日线"
+        if annual_error or not self._raw_has_expected_session(result,end):
+            # Public recent-history endpoint, same verified index ID. Replace the entire
+            # series, never append a partial current bar to a different feed.
+            url=f"https://d.10jqka.com.cn/v4/line/bk_{inner_code}/01/last.js"
+            try:
+                response=requests.get(url,headers=headers,timeout=15)
+                response.raise_for_status()
+                body=response.text
+                payload=json.loads(body[body.find("{"):body.rfind("}")+1])
+                recent=[line.split(",")[:7] for line in str(payload.get("data","")).split(";") if len(line.split(","))>=7]
+                candidate=pd.DataFrame(recent,columns=columns)
+                dates=pd.to_datetime(candidate["日期"],format="%Y%m%d",errors="coerce")
+                candidate=candidate.loc[dates.between(pd.Timestamp(start),pd.Timestamp(end))].copy()
+                import exchange_calendars as xcals
+                cal=xcals.get_calendar("XSHG")
+                expected=cal.sessions_in_range(pd.Timestamp(start),pd.Timestamp(end))
+                expected=pd.DatetimeIndex(expected).tz_localize(None).normalize()
+                actual=pd.DatetimeIndex(pd.to_datetime(candidate["日期"],format="%Y%m%d",errors="coerce")).normalize()
+                if actual.duplicated().any() or not set(expected).issubset(set(actual)) or not self._raw_has_expected_session(candidate,end):
+                    raise ValueError("近期序列不完整或仍未更新")
+                result=candidate
+                route="同花顺近期完整日线"
+            except Exception as exc:
+                raise RuntimeError(f"年度日线截止={self._actual_end(result)}；年度请求={annual_error or '完成'}；近期完整日线失败: {exc}") from exc
+        if result.empty:
             raise RuntimeError(f"同花顺未返回日线: {name}")
-        result = pd.DataFrame(rows, columns=["日期", "开盘", "最高", "最低", "收盘", "成交量", "成交额"])
         dates = pd.to_datetime(result["日期"], format="%Y%m%d", errors="coerce")
         begin, finish = pd.to_datetime(start), pd.to_datetime(end)
         result = result.loc[dates.between(begin, finish)].copy()
         result["数据源"] = "同花顺"
+        result["行情获取路径"]=route
+        result["供应商目录代码"]=outer_code
+        result["供应商指数代码"]=inner_code
         return result.reset_index(drop=True)
 
     @staticmethod
@@ -270,6 +360,8 @@ class EastmoneyAkshareProvider:
 
     def _load_sw_map(self) -> dict[str, str]:
         """加载申万官方一级/二级行业指数目录。"""
+        if getattr(self,"_sw_unavailable_reason",None):
+            raise RuntimeError(self._sw_unavailable_reason)
         if self._sw_map:
             return self._sw_map
         with self._fallback_lock:
@@ -279,15 +371,10 @@ class EastmoneyAkshareProvider:
             headers = {"User-Agent": "Mozilla/5.0", "Referer": "https://www.swsresearch.com/"}
             mapping: dict[str, str] = {}
             for level in ("一级行业", "二级行业"):
-                with warnings.catch_warnings():
-                    warnings.simplefilter("ignore", InsecureRequestWarning)
-                    response = requests.get(
-                        url,
-                        params={"page": 1, "page_size": 1000, "indextype": level},
-                        headers=headers,
-                        timeout=30,
-                        verify=False,
-                    )
+                response = requests.get(
+                    url, params={"page": 1, "page_size": 1000, "indextype": level},
+                    headers=headers, timeout=30,
+                )
                 response.raise_for_status()
                 rows = ((response.json().get("data") or {}).get("results") or [])
                 for row in rows:
@@ -305,7 +392,13 @@ class EastmoneyAkshareProvider:
 
     def _sw_history(self, name: str, start: str, end: str) -> pd.DataFrame:
         """申万官方一级/二级行业指数日线备用源。"""
-        mapping = self._load_sw_map()
+        if getattr(self,"_sw_unavailable_reason",None):
+            raise RuntimeError(self._sw_unavailable_reason)
+        try:
+            mapping = self._load_sw_map()
+        except requests.exceptions.SSLError:
+            self._sw_unavailable_reason="申万TLS证书验证失败，本轮停止请求；未关闭证书验证"
+            raise RuntimeError(self._sw_unavailable_reason) from None
         code = mapping.get(self._compact_board_name(name)) or mapping.get(self._normalize_board_name(name))
         if not code:
             raise LookupError(f"申万无同名一级/二级行业: {name}")
@@ -315,15 +408,12 @@ class EastmoneyAkshareProvider:
             if self._fresh(path):
                 result = self._read_cache(path)
             else:
-                with warnings.catch_warnings():
-                    warnings.simplefilter("ignore", InsecureRequestWarning)
-                    response = requests.get(
-                        "https://www.swsresearch.com/institute-sw/api/index_publish/trend/",
-                        params={"swindexcode": code, "period": "DAY"},
-                        headers={"User-Agent": "Mozilla/5.0", "Referer": "https://www.swsresearch.com/"},
-                        timeout=60,
-                        verify=False,
-                    )
+                response = requests.get(
+                    "https://www.swsresearch.com/institute-sw/api/index_publish/trend/",
+                    params={"swindexcode": code, "period": "DAY"},
+                    headers={"User-Agent": "Mozilla/5.0", "Referer": "https://www.swsresearch.com/"},
+                    timeout=60,
+                )
                 response.raise_for_status()
                 result = pd.DataFrame(response.json().get("data") or []).rename(columns={
                     "bargaindate": "日期", "openindex": "开盘", "maxindex": "最高",
@@ -386,15 +476,13 @@ class EastmoneyAkshareProvider:
                     try:
                         raw = self._ths_universe(kind)
                         # THS codes belong to a different namespace; never pass them to Eastmoney history.
-                        self._eastmoney_history_available = False
+                        # Source namespace is tracked per board below; do not disable other categories.
                     except Exception as ths_error:
                         raise RuntimeError(
                             f"{kind} 板块列表获取失败: 直连东方财富={direct_error}; "
                             f"AKShare/东方财富={ak_error}; 同花顺={ths_error}"
                         ) from ths_error
             self._write_cache(raw, path)
-        if "目录来源" in raw and raw["目录来源"].eq("同花顺").any():
-            self._eastmoney_history_available = False
         mapping = {
             _find_col(raw.columns, "板块名称", "名称"): "name",
             _find_col(raw.columns, "板块代码", "代码"): "code",
@@ -411,6 +499,24 @@ class EastmoneyAkshareProvider:
             raise ValueError(f"板块列表字段不符合预期: {list(raw.columns)}")
         out["code"] = out["code"].astype(str)
         out["kind"] = kind
+        out["目录来源"] = out.get("目录来源", pd.Series("东方财富",index=out.index)).fillna("东方财富")
+        # Supplement the primary catalogue with independently named THS boards.
+        # Exact normalized names only; do not equate related themes (e.g. computing and cybersecurity).
+        if not out["目录来源"].eq("同花顺").all():
+            try:
+                secondary = self._ths_universe(kind)
+                known = set(out["name"].map(self._normalize_board_name))
+                extra = secondary.loc[~secondary["板块名称"].map(self._normalize_board_name).isin(known)].rename(columns={"板块名称":"name","板块代码":"code"}).copy()
+                extra["kind"] = kind
+                extra["code"] = extra["code"].astype(str)
+                extra = extra.loc[~extra["code"].isin(out["code"])]
+                out = pd.concat([out,extra],ignore_index=True)
+                LOG.info("%s 同花顺独有目录补充 %d 个板块",kind,len(extra))
+            except Exception as exc:
+                LOG.warning("%s 同花顺目录补充失败（全集不完整）: %s",kind,exc)
+        if not hasattr(self,"_ths_only_keys"):
+            self._ths_only_keys=set()
+        self._ths_only_keys.update((kind,str(code)) for code in out.loc[out["目录来源"].eq("同花顺"),"code"])
         for col in ["snapshot_return", "snapshot_amount", "snapshot_turnover", "up_count", "down_count"]:
             out[col] = pd.to_numeric(out[col], errors="coerce") if col in out else float("nan")
         if {"up_count", "down_count"}.issubset(out.columns):
@@ -423,41 +529,105 @@ class EastmoneyAkshareProvider:
     def _history_path(self, kind: str, code: str, name: str) -> Path:
         return self.cache_dir / "histories" / kind / f"{code}_{_safe_name(name)}.csv"
 
+    def _history_cache_valid(self, path: Path, start: str, end: str) -> bool:
+        if not self._fresh(path):
+            return False
+        meta_path = path.with_suffix(".json")
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            raw = self._read_cache(path)
+            date_col = _find_col(raw.columns, "日期", "date")
+            dates = _parse_market_dates(raw[date_col]).dropna() if date_col else pd.Series(dtype="datetime64[ns]")
+            expected = expected_close_session(pd.Timestamp(end))
+            return (meta["requested_start"] <= start
+                    and meta["expected_trade_date"] == str(expected.date())
+                    and meta.get("adjustment") == "none"
+                    and meta.get("source") and not dates.empty
+                    and meta.get("last_actual_date") == str(dates.max().date())
+                    and dates.max().normalize() == expected)
+        except (OSError, KeyError, ValueError, TypeError):
+            return False
+
+    @staticmethod
+    def _raw_has_expected_session(raw: pd.DataFrame, end: str) -> bool:
+        if raw.empty:
+            return False
+        date_col = _find_col(raw.columns, "日期", "date")
+        if date_col is None:
+            return False
+        dates = _parse_market_dates(raw[date_col]).dropna()
+        expected = expected_close_session(pd.Timestamp(end))
+        return bool((dates <= expected).any() and dates[dates <= expected].max().normalize() == expected)
+
+    def _write_history_cache(self, raw: pd.DataFrame, path: Path, start: str, end: str) -> None:
+        self._write_cache(raw, path)
+        source = str(raw["数据源"].iloc[-1]) if "数据源" in raw else "东方财富"
+        date_col = _find_col(raw.columns, "日期", "date")
+        dates = _parse_market_dates(raw[date_col]).dropna() if date_col else pd.Series(dtype="datetime64[ns]")
+        meta = {"requested_start": start, "requested_end": end,
+                "expected_trade_date": str(expected_close_session(pd.Timestamp(end)).date()),
+                "last_actual_date": str(dates.max().date()) if not dates.empty else "",
+                "adjustment": "none", "source": source}
+        path.with_suffix(".json").write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+
     def get_history(self, kind: str, code: str, name: str, start: str, end: str) -> pd.DataFrame:
         path = self._history_path(kind, code, name)
-        if self._fresh(path):
+        if self._history_cache_valid(path, start, end):
             raw = self._read_cache(path)
         else:
             eastmoney_error: Exception | None = None
             raw = pd.DataFrame()
-            if self._eastmoney_history_available is not False:
+            ths_only = (kind,str(code)) in getattr(self,"_ths_only_keys",set())
+            if not ths_only and self._eastmoney_history_available is not False:
                 try:
                     raw = self._direct_history(code, start, end)
+                    if not self._raw_has_expected_session(raw, end):
+                        raise ValueError("东方财富缺少预期收盘交易日")
                 except Exception as exc:
                     eastmoney_error = exc
+                    raw = pd.DataFrame()
             if raw.empty:
                 try:
                     raw = self._ths_history(kind, name, start, end)
+                    if not self._raw_has_expected_session(raw, end):
+                        raise ValueError("同花顺缺少预期收盘交易日")
                 except Exception as ths_error:
+                    raw = pd.DataFrame()
                     sw_error: Exception | str = "仅行业板块适用"
-                    if kind == "industry":
+                    licensed_error = "未配置授权数据"
+                    licensed = getattr(self,"licensed_ths",None)
+                    if licensed is not None and licensed.enabled and ths_only:
+                        try:
+                            raw=licensed.history(kind,name,start,end,index_code=getattr(self,"_ths_index_ids",{}).get((kind,name),code if kind=="industry" else None))
+                            if not self._raw_has_expected_session(raw,end):
+                                raise ValueError(f"授权数据截止={self._actual_end(raw)}，预期={end}")
+                        except Exception as exc:
+                            licensed_error=str(exc)
+                            raw=pd.DataFrame()
+                    if raw.empty and kind == "industry":
                         try:
                             raw = self._sw_history(name, start, end)
+                            if not self._raw_has_expected_session(raw, end):
+                                raise ValueError("申万缺少预期收盘交易日")
                         except Exception as exc:
                             sw_error = exc
+                            raw = pd.DataFrame()
                     baostock_error: Exception | str = "未启用"
                     if raw.empty and getattr(self, "baostock_mode", "off") != "off":
                         try:
                             raw = self._baostock_history(kind, name, start, end)
+                            if not self._raw_has_expected_session(raw, end):
+                                raise ValueError("BaoStock缺少预期收盘交易日")
                         except Exception as exc:
                             baostock_error = exc
+                            raw = pd.DataFrame()
                     if raw.empty:
                         raise RuntimeError(
-                            f"东方财富失败: {eastmoney_error or '端点探测已判定不可用'}; "
+                            f"东方财富失败: {eastmoney_error or ('同花顺目录/不使用错误代码' if ths_only else '端点探测已判定不可用')}; "
                             f"同花顺失败: {ths_error}; 申万失败: {sw_error}; "
-                            f"BaoStock失败: {baostock_error}"
+                            f"BaoStock失败: {baostock_error}; 授权数据: {licensed_error}"
                         ) from ths_error
-            self._write_cache(raw, path)
+            self._write_history_cache(raw, path, start, end)
         if raw.empty:
             return raw
         rename = {}
@@ -479,7 +649,21 @@ class EastmoneyAkshareProvider:
         for col in ["open", "close", "high", "low", "pct_change", "volume", "amount", "turnover"]:
             if col in out:
                 out[col] = pd.to_numeric(out[col], errors="coerce")
-        return out.dropna(subset=["date", "close"]).sort_values("date").reset_index(drop=True)
+        out = out[out["date"] <= expected_close_session(pd.Timestamp(end))]
+        out = out.dropna(subset=["date", "close"]).sort_values("date").reset_index(drop=True)
+        if out["date"].duplicated().any() or (out["close"] <= 0).any():
+            raise ValueError(f"{kind}/{name} 历史日线日期或价格异常")
+        if {"high", "low"}.issubset(out):
+            invalid = (out["high"] < out["low"]) | (out["close"] > out["high"]) | (out["close"] < out["low"])
+            if "open" in out:
+                invalid |= (out["open"] > out["high"]) | (out["open"] < out["low"])
+            if invalid.any():
+                raise ValueError(f"{kind}/{name} 历史OHLC异常")
+        if "amount" in out and (out["amount"] < 0).any():
+            raise ValueError(f"{kind}/{name} 成交额为负")
+        if out.empty or out["date"].max() != expected_close_session(pd.Timestamp(end)):
+            raise ValueError(f"{kind}/{name} 缺少预期收盘交易日 {expected_close_session(pd.Timestamp(end)).date()}")
+        return out
 
     def get_histories(self, boards: pd.DataFrame, start: str, end: str, max_workers: int = 8) -> FetchResult:
         histories: dict[tuple[str, str], pd.DataFrame] = {}
@@ -487,17 +671,20 @@ class EastmoneyAkshareProvider:
         rows = boards[["kind", "code", "name"]].to_dict("records")
         uncached = [
             r for r in rows
-            if not self._fresh(self._history_path(str(r["kind"]), str(r["code"]), str(r["name"])))
+            if not self._history_cache_valid(self._history_path(str(r["kind"]), str(r["code"]), str(r["name"])), start, end)
         ]
-        if uncached and self._eastmoney_history_available is None:
+        probes = [r for r in uncached if (str(r["kind"]),str(r["code"])) not in getattr(self,"_ths_only_keys",set())]
+        if probes and self._eastmoney_history_available is None:
             probe_errors = []
-            for probe in uncached[:3]:
+            for probe in probes[:3]:
                 try:
                     raw = self._direct_history(str(probe["code"]), start, end)
                     if raw.empty:
                         raise RuntimeError("端点返回空日线")
+                    if not self._raw_has_expected_session(raw, end):
+                        raise RuntimeError("端点缺少预期收盘交易日")
                     self._eastmoney_history_available = True
-                    self._write_cache(raw, self._history_path(str(probe["kind"]), str(probe["code"]), str(probe["name"])))
+                    self._write_history_cache(raw, self._history_path(str(probe["kind"]), str(probe["code"]), str(probe["name"])), start, end)
                     LOG.info("东方财富板块日线端点可用")
                     break
                 except Exception as exc:
@@ -530,7 +717,7 @@ class EastmoneyAkshareProvider:
                     else:
                         failures.append({**row, "error": f"有效日线不足: {len(frame)}"})
                 except Exception as exc:  # 单板块失败不终止全局扫描
-                    failures.append({**row, "error": str(exc)[:300]})
+                    failures.append({**row, "error": str(exc)[:1800]})
         return FetchResult(histories=histories, failures=failures)
 
     def get_fund_flows(self, kinds: Iterable[str]) -> pd.DataFrame:
@@ -553,8 +740,11 @@ class EastmoneyAkshareProvider:
                     pct_col = _find_col(raw.columns, "主力净流入-净占比")
                     if not all([name_col, amount_col, pct_col]):
                         raise ValueError(f"资金流字段异常: {list(raw.columns)}")
-                    x = raw[[name_col, amount_col, pct_col]].copy()
-                    x.columns = ["name", f"flow_{window}d_amount", f"flow_{window}d_pct"]
+                    code_col = _find_col(raw.columns, "板块代码", "f12")
+                    x = raw[[*([code_col] if code_col else []), name_col, amount_col, pct_col]].copy()
+                    x.columns = [*(["code"] if code_col else []), "name", f"flow_{window}d_amount", f"flow_{window}d_pct"]
+                    if code_col:
+                        x["code"] = x["code"].astype(str)
                     x["kind"] = kind
                     x[f"flow_{window}d_amount"] = pd.to_numeric(x[f"flow_{window}d_amount"], errors="coerce")
                     x[f"flow_{window}d_pct"] = pd.to_numeric(x[f"flow_{window}d_pct"], errors="coerce")
@@ -568,7 +758,9 @@ class EastmoneyAkshareProvider:
             return pd.DataFrame(columns=["kind", "name"])
         result = pieces[0]
         for piece in pieces[1:]:
-            result = result.merge(piece, on=["kind", "name"], how="outer")
+            keys = ["kind", "code"] if "code" in result and "code" in piece else ["kind", "name"]
+            result = result.merge(piece.drop(columns=["name"]) if "code" in keys else piece,
+                                  on=keys, how="outer")
         return result
 
     def _direct_fund_flow(self, kind: str, window: int) -> pd.DataFrame:
@@ -595,7 +787,7 @@ class EastmoneyAkshareProvider:
                 break
             page += 1
         raw = pd.DataFrame(rows).rename(columns={
-            "f14": "名称", amount_field: f"{window}日主力净流入-净额",
+            "f12": "板块代码", "f14": "名称", amount_field: f"{window}日主力净流入-净额",
             pct_field: f"{window}日主力净流入-净占比",
         })
         return raw

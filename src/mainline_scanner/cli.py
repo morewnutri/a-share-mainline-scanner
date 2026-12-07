@@ -27,12 +27,12 @@ from .trading_calendar import expected_close_session
 
 DEFAULT_EXCLUDE = ""
 # Audit-only queries: never influence rankings, scoring, or trade permissions.
-FOCUS_QUERIES = {"华为昇腾/算力":["华为","昇腾","晟腾","算力"],"量子科技":["量子"],"网络安全":["网络安全","数据安全","信息安全","信创"],"鸿蒙":["鸿蒙"]}
+FOCUS_QUERIES = {"华为昇腾/算力":["华为","昇腾","晟腾","算力","东数西算"],"量子科技":["量子"],"网络安全":["网络安全","数据安全","信息安全","信创"],"鸿蒙":["鸿蒙"]}
 
 
 def build_focus_audit(audit, scored):
     cols = ["kind","code","name","research_pool","lifecycle","mainline_score","ignition_score","exhaustion_score","ret_1d","ret_5d","ret_10d","rs_5d","amount_ratio_1_prior20","amount_ratio_5_prior20","mainline_blockers","ignition_blockers"]
-    base=audit[[c for c in ("kind","code","name","catalog_source","audit_status","history_source","history_rows","history_end","fetch_error","in_final_scoring") if c in audit]].copy()
+    base=audit[[c for c in ("kind","code","name","catalog_source","audit_status","history_source","行情获取路径","供应商目录代码","供应商指数代码","history_rows","history_end","fetch_error","in_final_scoring") if c in audit]].copy()
     fields=scored[[c for c in cols if c in scored]].drop(columns="name",errors="ignore")
     base=base.merge(fields,on=["kind","code"],how="left",validate="one_to_one") if not base.duplicated(["kind","code"]).any() else base.merge(fields,on=["kind","code"],how="left")
     groups=[]

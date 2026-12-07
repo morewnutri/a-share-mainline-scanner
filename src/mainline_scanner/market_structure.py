@@ -12,7 +12,7 @@ LOG=logging.getLogger(__name__)
 PARAMS={"coverage":.8,"min_peers":10,"relative_strength_pp":2.0,"min_stock_coverage":.8,
         "min_members":10,"core_min_count":3,"core_excess_pp":3.0,"core_persistence":.6,
         "broad_positive":.6,"defensive_beta":.7,
-        "defensive_vol_ratio":.8,"narrowing_pp":10.0,"member_budget":400,
+        "defensive_vol_ratio":.8,"narrowing_pp":10.0,"weak_positive_pct":20.0,"weak_strong_pct":10.0,"forward_sigma":2.0,"member_budget":400,
         "board_budget":20,"time_budget_seconds":240}
 
 def sessions_to(day,n):
@@ -117,7 +117,7 @@ def index_structure(panel,benchmark,boards,replay_days=20):
         # Separate concentration from broad loss of participation. Falling head premium
         # cannot negate a broad collapse. Level and change are independent evidence.
         out["narrowing_watch"]=(out["strong_width_change_5d_pp"]<=-PARAMS["narrowing_pp"])&(out["gap_change_5d_pp"]>0)
-        out["broad_weakness_watch"]=out["positive_5d_board_pct"].le(20)&out["median_5d_pct"].lt(0)&out["strong_board_pct"].le(10)
+        out["broad_weakness_watch"]=out["positive_5d_board_pct"].le(PARAMS["weak_positive_pct"])&out["median_5d_pct"].lt(0)&out["strong_board_pct"].le(PARAMS["weak_strong_pct"])
         out["collapse_watch"]=out["broad_weakness_watch"]&out["strong_width_change_5d_pp"].le(-PARAMS["narrowing_pp"])
         out["breadth_risk_state"]=np.select([out["collapse_watch"],out["broad_weakness_watch"],out["narrowing_watch"]],
             ["广泛强势瓦解","广泛弱势","头部集中/收窄"],default="未触发上述风险")
@@ -155,7 +155,7 @@ def validate_structure(summary,benchmark,horizon=5):
             if pd.isna(old) or pd.isna(collapse): continue
             # Compare on identical eligible days. A future closing decline of two
             # preceding daily standard deviations is independent of board labels.
-            event=float(future.min()/px.iloc[i]-1)<=-2*float(vol.iloc[i])
+            event=float(future.min()/px.iloc[i]-1)<=-PARAMS["forward_sigma"]*float(vol.iloc[i])
             samples.append((event,bool(old),bool(old or collapse or row["broad_weakness_watch"])))
         for label,col in (("原收窄",1),("收窄+瓦解+广泛弱势",2)):
             n=len(samples); events=sum(x[0] for x in samples); alerts=sum(x[col] for x in samples)
@@ -329,7 +329,7 @@ def member_structure(codes,histories,benchmark,day,market_breadth=None):
                   member_narrowing_watch=bool((previous-breadth)*100>=PARAMS["narrowing_pp"] and core_ret>median))
     return result
 
-def sample_market_breadth(bs,day,days,deadline,size=80):
+def sample_market_breadth(bs,day,days,deadline,size=80,licensed=None):
     """Random sample of active SH/SZ securities from dated list; not all-A breadth."""
     q=bs.query_all_stock(day=pd.Timestamp(day).strftime("%Y-%m-%d"))
     if q.error_code!="0": raise ValueError(q.error_msg)
@@ -338,6 +338,30 @@ def sample_market_breadth(bs,day,days,deadline,size=80):
     if q.error_code!="0": raise ValueError(q.error_msg)
     f=pd.DataFrame(rows,columns=q.fields)
     universe=sorted({str(c)[3:] for c in f.loc[f["tradeStatus"].astype(str).eq("1"),"code"] if stock_code(str(c)[3:])==str(c) and str(c).startswith(("sh.","sz."))})
+    authorized_error=""
+    if licensed is not None and licensed.enabled and time.monotonic()<deadline:
+        try:
+            date=pd.Timestamp(day).strftime("%Y%m%d")
+            daily=licensed.call("daily",trade_date=date,fields="ts_code,trade_date,pct_chg")
+            if not {"ts_code","trade_date","pct_chg"}.issubset(daily) or not daily["trade_date"].astype(str).eq(date).all() or len(daily)>=6000:
+                raise ValueError("授权市场截面日期/行数异常")
+            raw=daily["ts_code"].astype(str)
+            if raw.duplicated().any():
+                raise ValueError("授权市场截面代码重复")
+            valid_format=raw.str.fullmatch(r"\\d{6}\\.(SH|SZ)")
+            matches=raw.str.slice(0,6).map(stock_code).eq(raw.str.slice(7).str.lower()+"."+raw.str.slice(0,6))
+            known=daily.loc[valid_format & matches & raw.str.slice(0,6).isin(universe)].copy()
+            value=pd.to_numeric(known["pct_chg"],errors="coerce")
+            value=value[np.isfinite(value)]
+            coverage=len(value)/len(universe) if universe else 0.
+            if len(value)<1000 or coverage<.95:
+                raise ValueError(f"沪深活跃股覆盖不足 {coverage:.1%}")
+            breadth=float((value>0).mean())
+            return {"market_breadth_value":breadth,"market_breadth_basis":"授权日线/当日BaoStock沪深活跃股集合（非全A）",
+                    "market_breadth_valid":len(value),"market_breadth_target":len(universe),"market_breadth_coverage":coverage},{}
+        except Exception as exc:
+            authorized_error=str(exc)
+            LOG.warning("授权市场广度不可用，继续免费抽样: %s",exc)
     rng=np.random.default_rng(2026)
     sample=sorted(rng.choice(universe,size=min(size,len(universe)),replace=False))
     valid=[]; cache={}
@@ -351,7 +375,7 @@ def sample_market_breadth(bs,day,days,deadline,size=80):
         except Exception as exc: LOG.warning("市场抽样失败 %s: %s",c,exc)
     coverage=len(valid)/len(sample) if len(sample) else 0.
     value=float(np.mean(np.array(valid)>0)) if coverage>=.8 and len(valid)>=60 else np.nan
-    return {"market_sample_breadth":value,"market_sample_valid":len(valid),"market_sample_target":len(sample),"market_sample_coverage":coverage,"market_sample_universe":len(universe)},cache
+    return {"market_breadth_value":value,"market_breadth_basis":"沪深随机样本估计/非全A","market_sample_breadth":value,"market_sample_valid":len(valid),"market_sample_target":len(sample),"market_sample_coverage":coverage,"market_sample_universe":len(universe),"market_authorized_error":authorized_error},cache
 
 
 def enrich_v4(scored,boards,histories,market,day,provider,stock_budget=400,board_budget=20,time_budget=240):
@@ -418,9 +442,8 @@ def enrich_v4(scored,boards,histories,market,day,provider,stock_budget=400,board
                 breadth=float(row["market_breadth"].iloc[0]); sample_info={"market_breadth_basis":"外部全市场文件/覆盖率>=90%"}
         if not np.isfinite(breadth):
             try:
-                sample_info,sample_cache=sample_market_breadth(bs,day,days,min(deadline,time.monotonic()+60))
-                breadth=sample_info["market_sample_breadth"]
-                sample_info["market_breadth_basis"]="沪深随机样本估计/非全A"
+                sample_info,sample_cache=sample_market_breadth(bs,day,days,min(deadline,time.monotonic()+90),licensed=getattr(provider,"licensed_ths",None))
+                breadth=sample_info["market_breadth_value"]
                 cache.update(sample_cache)
             except Exception as exc:
                 sample_info={"market_breadth_basis":"市场广度不可用","market_sample_error":str(exc)}

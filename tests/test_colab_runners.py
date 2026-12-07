@@ -58,3 +58,28 @@ def test_focus_audit_preserves_failed_board_without_promoting_it():
     assert pd.isna(failed["mainline_score"]) and not bool(failed["in_final_scoring"])
     assert out.loc[out["name"].eq("量子科技"),"mainline_score"].iloc[0]==81
     assert out["audit_status"].str.contains("目录未命中",na=False).any()
+
+
+def test_ths_history_adapter_rescues_named_concept_without_guessing(monkeypatch):
+    import pandas as pd
+    import pytest
+    from types import SimpleNamespace
+    from mainline_scanner.data import EastmoneyAkshareProvider
+    p=EastmoneyAkshareProvider.__new__(EastmoneyAkshareProvider)
+    p._ths_catalogs={"concept":{"华为昇腾":"309090","东数西算(算力)":"308828"}}
+    def fail(*args):
+        raise RuntimeError("direct endpoint unavailable")
+    p._ths_history_direct=fail
+    calls=[]
+    def adapter(**kw):
+        calls.append(kw)
+        return pd.DataFrame({"日期":["2025-05-30"],"收盘价":[100.]})
+    p.ak=SimpleNamespace(stock_board_concept_index_ths=adapter)
+    result=p._ths_history("concept","华为昇腾","20250501","20250530")
+    assert result["数据源"].iloc[0]=="同花顺"
+    assert calls[0]["symbol"]=="华为昇腾"
+    with pytest.raises(RuntimeError):
+        p._ths_history("concept","未知概念","20250501","20250530")
+    assert len(calls)==1
+    with pytest.raises(RuntimeError):
+        p._ths_history("concept","华为昇腾","20250501","20250606")

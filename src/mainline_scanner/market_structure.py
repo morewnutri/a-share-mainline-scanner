@@ -510,3 +510,22 @@ def attach_member_summary(summary,scored,day):
         out.loc[mask,"member_narrowing_candidate_count"]=int(g.get("member_narrowing_watch",pd.Series(False,index=g.index)).eq(True).sum()) if verified.any() else np.nan
         out.loc[mask,"member_summary_scope"]="有限候选/当前成分回溯，不是全市场比例"
     return out
+
+
+def apply_coverage_scope(scored,boards):
+    """Keep score/lifecycle as observations, but do not confirm a low-coverage category."""
+    out=scored.copy()
+    targets=boards.groupby("kind")["code"].nunique()
+    valid=out.loc[~out["history_source"].astype(str).str.contains("合成")].groupby("kind")["code"].nunique()
+    out["category_target_count"]=out["kind"].map(targets)
+    out["category_scored_count"]=out["kind"].map(valid).fillna(0)
+    out["category_coverage"]=out["category_scored_count"]/out["category_target_count"].replace(0,np.nan)
+    out["category_rank_eligible"]=out["category_coverage"].ge(PARAMS["coverage"])
+    out["research_pool_before_coverage"]=out["research_pool"]
+    limited=~out["category_rank_eligible"]
+    opportunity=out["research_pool"].isin(["当前主线","扩散强势观察","新主线形成","潜伏观察","强势调整/分歧"])
+    out.loc[limited&opportunity,"research_pool"]="低覆盖样本观察"
+    out["ranking_scope"]=np.where(limited,"覆盖不足/仅样本","本次目录样本/非全市场")
+    verified=out.get("member_type",pd.Series("",index=out.index)).isin(["全面扩散候选","核心抱团候选","未确认进攻性质"])
+    out["mainline_confirmation_scope"]=np.select([limited,verified],["覆盖不足/不可确认全类别","指数级/当前成分已核查"],default="指数级/成分广度未核实")
+    return out

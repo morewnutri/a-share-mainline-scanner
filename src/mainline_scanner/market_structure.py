@@ -219,27 +219,35 @@ def _public_membership(provider,row,deadline=None):
             url=base+"code/"+code+"/" if n==1 else base+"field/264648/order/desc/page/"+str(n)+"/ajax/1/code/"+code
             res=requests.get(url,headers=headers,timeout=10)
             res.raise_for_status()
-            soup=BeautifulSoup(res.text,"lxml")
-            table=soup.find("table")
-            if table is None:
-                raise ValueError("同花顺成分表缺失")
-            cols=[x.get_text(strip=True) for x in table.find_all("th")]
-            if "代码" not in cols:
-                raise ValueError("同花顺成分表字段异常")
-            pos=cols.index("代码"); codes=[]
+            # A detail page may start with an unrelated index or summary table.
+            body = res.content if getattr(res,"content",None) else res.text
+            soup=BeautifulSoup(body,"lxml")
+            candidates=[]
+            for table in soup.find_all("table"):
+                cols=[x.get_text(strip=True) for x in table.find_all("th")]
+                ids=[j for j,c in enumerate(cols) if c in ("代码","股票代码")]
+                if len(ids)==1 and any(c in ("名称","股票名称","股票简称","简称") for c in cols):
+                    candidates.append((table,ids[0]))
+            if len(candidates)!=1:
+                raise ValueError("同花顺成分表缺失或不唯一")
+            table,pos=candidates[0]
+            codes=[]
             for tr in table.find_all("tr"):
                 cells=tr.find_all("td")
                 if not cells: continue
                 if len(cells)<=pos or not re.fullmatch(r"\d{6}",cells[pos].get_text(strip=True)):
                     raise ValueError("同花顺成分行异常")
                 codes.append(cells[pos].get_text(strip=True))
-            node=soup.select_one(".page_info")
+            pages=soup.select(".page_info")
+            if len({x.get_text(strip=True) for x in pages}) > 1:
+                raise ValueError("同花顺成分页数冲突")
+            node=pages[0] if pages else None
             m=re.fullmatch(r"\s*(\d+)\s*/\s*(\d+)\s*",node.get_text(strip=True)) if node else None
             if not m or int(m[1])!=n:
                 raise ValueError("未验证同花顺页数，拒绝部分名单")
             return codes,int(m[2])
         codes,total=page(1)
-        if not 1<=total<=40:
+        if not codes or not 1<=total<=40:
             raise ValueError("同花顺页数超出本轮预算")
         for n in range(2,total+1):
             chunk,t=page(n)

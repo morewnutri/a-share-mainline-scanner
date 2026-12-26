@@ -91,6 +91,33 @@ def parser() -> argparse.ArgumentParser:
     return p
 
 
+def _catalogues(provider,args):
+    source_universes = []
+    universes = []
+    failed = []
+    args.output_dir.mkdir(parents=True,exist_ok=True)
+    for kind in args.board_types:
+        try:
+            u = provider.get_universe(kind)
+            if u.empty or not {"kind","code","name"}.issubset(u):
+                raise ValueError("板块目录为空或字段缺失")
+        except (OSError,RuntimeError,ValueError,KeyError) as exc:
+            logging.warning("%s 目录不可用，隔离本类，保留其他类别 · %s",kind,type(exc).__name__)
+            failed.append({"kind":kind,"error":"目录获取失败 "+type(exc).__name__})
+            continue
+        source_universes.append(u.copy())
+        if args.exclude_regex and kind == "concept":
+            u = u[~u["name"].astype(str).str.contains(args.exclude_regex, regex=True, na=False)]
+        if args.limit:
+            u = u.head(args.limit)
+        universes.append(u)
+    pd.DataFrame(failed,columns=["kind","error"]).to_csv(
+        args.output_dir/"板块目录失败.csv",index=False,encoding="utf-8-sig")
+    if not universes:
+        raise RuntimeError("所有请求的板块目录均不可用")
+    return source_universes,universes
+
+
 def run(args: argparse.Namespace) -> dict[str, Path]:
     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     provider = EastmoneyAkshareProvider(
@@ -101,16 +128,7 @@ def run(args: argparse.Namespace) -> dict[str, Path]:
         baostock_mode=args.baostock_mode,
         baostock_max_constituents=args.baostock_max_constituents,
     )
-    source_universes = []
-    universes = []
-    for kind in args.board_types:
-        u = provider.get_universe(kind)
-        source_universes.append(u.copy())
-        if args.exclude_regex and kind == "concept":
-            u = u[~u["name"].astype(str).str.contains(args.exclude_regex, regex=True, na=False)]
-        if args.limit:
-            u = u.head(args.limit)
-        universes.append(u)
+    source_universes,universes = _catalogues(provider,args)
     boards = pd.concat(universes, ignore_index=True)
     source_boards = pd.concat(source_universes, ignore_index=True)
     captured_at = datetime.now(ZoneInfo("Asia/Shanghai")).replace(tzinfo=None)
@@ -131,6 +149,12 @@ def run(args: argparse.Namespace) -> dict[str, Path]:
         if len(required)<12 or not set(required).issubset(set(dates)) or dates.max()!=market_as_of:
             fetched.failures.append({"kind":key[0],"code":key[1],"name":board_names.get(key,key[1]),"error":"最近60日交易日缺口或截止日期异常"})
             del fetched.histories[key]
+    # Keep stage diagnostics even when no board advances to scoring.
+    args.output_dir.mkdir(parents=True,exist_ok=True)
+    pd.DataFrame(fetched.failures,columns=["kind","code","name","error"]).to_csv(
+        args.output_dir/"板块日线失败.csv",index=False,encoding="utf-8-sig")
+    if not fetched.histories:
+        raise RuntimeError("全部板块日线未通过核验，详见板块日线失败.csv")
     flows = provider.get_fund_flows(args.board_types) if market_as_of.date() == captured_at.date() else pd.DataFrame()
     # Isolate indicative provider snapshots before any derived score or amount-share calculation.
     safe_boards=boards.drop(columns=["breadth","up_count","down_count","snapshot_return","snapshot_amount","snapshot_turnover","leader_stock"],errors="ignore")

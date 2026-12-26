@@ -46,6 +46,29 @@ def _parse_market_dates(values: pd.Series) -> pd.Series:
     return parsed
 
 
+def _reconcile_ths(annual, recent, expected):
+    """Same request and index only. Require matching overlap and a complete calendar."""
+    def dated(frame):
+        days = _parse_market_dates(frame["日期"])
+        d = frame.set_index(days).loc[days.isin(expected).to_numpy()]
+        if d.index.has_duplicates:
+            raise ValueError("同指数日线日期冲突")
+        return d
+    a, r = dated(annual), dated(recent)
+    common = a.index.intersection(r.index)
+    if len(common) < 5:
+        raise ValueError("年度与近期日线重叠不足5日")
+    for field in ["开盘","最高","最低","收盘","成交量","成交额"]:
+        x = pd.to_numeric(a.loc[common,field],errors="coerce")
+        y = pd.to_numeric(r.loc[common,field],errors="coerce")
+        if not x.eq(y).all():
+            raise ValueError(f"同指数重叠日{field}冲突")
+    joint = pd.concat([a.loc[~a.index.isin(r.index)], r]).sort_index()
+    if not joint.index.equals(expected):
+        raise ValueError("同指数核对后交易日仍有缺口")
+    return joint.reset_index(drop=True)
+
+
 @dataclass
 class FetchResult:
     histories: dict[tuple[str, str], pd.DataFrame]
@@ -254,6 +277,8 @@ class EastmoneyAkshareProvider:
         except LookupError:
             raise  # never guess a different concept by fuzzy matching
         except Exception as direct_error:
+            if getattr(getattr(direct_error,"response",None),"status_code",None) in (401,403,429):
+                raise
             catalog=self._ths_catalogs.get(kind,{})
             names=[n for n in catalog if self._normalize_board_name(n)==self._normalize_board_name(name)]
             exact=name if name in catalog else (names[0] if len(names)==1 else None)
@@ -264,6 +289,7 @@ class EastmoneyAkshareProvider:
                 result=fn(symbol=exact,start_date=start,end_date=end).copy()
                 if not self._raw_has_expected_session(result,end):
                     raise ValueError(f"AKShare同花顺缺少预期收盘交易日，实际截止={self._actual_end(result)}，预期={end}")
+                self._normalize(result, kind, name, end)
                 result["数据源"]="同花顺"
                 result["行情获取路径"]="AKShare同花顺指数接口"
                 LOG.info("%s 同花顺直连失败，AKShare指数接口成功",name)
@@ -311,16 +337,19 @@ class EastmoneyAkshareProvider:
                     if len(values) >= 7:
                         rows.append(values[:7])
             except Exception as exc:
-                if getattr(getattr(exc,"response",None),"status_code",None) in (401,403):
+                if getattr(getattr(exc,"response",None),"status_code",None) in (401,403,429):
                     raise
                 annual_error=str(exc)
                 break
         columns=["日期","开盘","最高","最低","收盘","成交量","成交额"]
         result=pd.DataFrame(rows,columns=columns)
         route="同花顺年度日线"
+        try:
+            self._normalize(result,kind,name,end)
+        except ValueError as exc:
+            annual_error = annual_error or str(exc)
         if annual_error or not self._raw_has_expected_session(result,end):
-            # Public recent-history endpoint, same verified index ID. Replace the entire
-            # series, never append a partial current bar to a different feed.
+            # Both payloads use the same verified bk_ index ID and /01/ series.
             url=f"https://d.10jqka.com.cn/v4/line/bk_{inner_code}/01/last.js"
             try:
                 response=requests.get(url,headers=headers,timeout=15)
@@ -336,11 +365,17 @@ class EastmoneyAkshareProvider:
                 expected=cal.sessions_in_range(pd.Timestamp(start),pd.Timestamp(end))
                 expected=pd.DatetimeIndex(expected).tz_localize(None).normalize()
                 actual=pd.DatetimeIndex(pd.to_datetime(candidate["日期"],format="%Y%m%d",errors="coerce")).normalize()
-                if actual.duplicated().any() or not set(expected).issubset(set(actual)) or not self._raw_has_expected_session(candidate,end):
-                    raise ValueError("近期序列不完整或仍未更新")
-                result=candidate
+                if actual.duplicated().any() or not self._raw_has_expected_session(candidate,end):
+                    raise ValueError(f"近期序列重复或仍未更新，实际截止={self._actual_end(candidate)}")
                 route="同花顺近期完整日线"
+                if not set(expected).issubset(set(actual)):
+                    candidate = _reconcile_ths(result, candidate, expected)
+                    route="同花顺同指数年度及近期日线核对"
+                self._normalize(candidate,kind,name,end)
+                result=candidate
             except Exception as exc:
+                if getattr(getattr(exc,"response",None),"status_code",None) in (401,403,429):
+                    raise
                 raise RuntimeError(f"年度日线截止={self._actual_end(result)}；年度请求={annual_error or '完成'}；近期完整日线失败: {exc}") from exc
         if result.empty:
             raise RuntimeError(f"同花顺未返回日线: {name}")
@@ -539,6 +574,7 @@ class EastmoneyAkshareProvider:
             date_col = _find_col(raw.columns, "日期", "date")
             dates = _parse_market_dates(raw[date_col]).dropna() if date_col else pd.Series(dtype="datetime64[ns]")
             expected = expected_close_session(pd.Timestamp(end))
+            self._normalize(raw, path.parent.name, path.stem, end)
             return (meta["requested_start"] <= start
                     and meta["expected_trade_date"] == str(expected.date())
                     and meta.get("adjustment") == "none"
@@ -581,16 +617,14 @@ class EastmoneyAkshareProvider:
             if not ths_only and self._eastmoney_history_available is not False:
                 try:
                     raw = self._direct_history(code, start, end)
-                    if not self._raw_has_expected_session(raw, end):
-                        raise ValueError("东方财富缺少预期收盘交易日")
+                    self._normalize(raw,kind,name,end)
                 except Exception as exc:
                     eastmoney_error = exc
                     raw = pd.DataFrame()
             if raw.empty:
                 try:
                     raw = self._ths_history(kind, name, start, end)
-                    if not self._raw_has_expected_session(raw, end):
-                        raise ValueError("同花顺缺少预期收盘交易日")
+                    self._normalize(raw,kind,name,end)
                 except Exception as ths_error:
                     raw = pd.DataFrame()
                     sw_error: Exception | str = "仅行业板块适用"
@@ -599,6 +633,7 @@ class EastmoneyAkshareProvider:
                     if licensed is not None and licensed.enabled and ths_only:
                         try:
                             raw=licensed.history(kind,name,start,end,index_code=getattr(self,"_ths_index_ids",{}).get((kind,name),code if kind=="industry" else None))
+                            self._normalize(raw,kind,name,end)
                             if not self._raw_has_expected_session(raw,end):
                                 raise ValueError(f"授权数据截止={self._actual_end(raw)}，预期={end}")
                         except Exception as exc:
@@ -607,6 +642,7 @@ class EastmoneyAkshareProvider:
                     if raw.empty and kind == "industry":
                         try:
                             raw = self._sw_history(name, start, end)
+                            self._normalize(raw,kind,name,end)
                             if not self._raw_has_expected_session(raw, end):
                                 raise ValueError("申万缺少预期收盘交易日")
                         except Exception as exc:
@@ -616,6 +652,7 @@ class EastmoneyAkshareProvider:
                     if raw.empty and getattr(self, "baostock_mode", "off") != "off":
                         try:
                             raw = self._baostock_history(kind, name, start, end)
+                            self._normalize(raw,kind,name,end)
                             if not self._raw_has_expected_session(raw, end):
                                 raise ValueError("BaoStock缺少预期收盘交易日")
                         except Exception as exc:
@@ -627,9 +664,14 @@ class EastmoneyAkshareProvider:
                             f"同花顺失败: {ths_error}; 申万失败: {sw_error}; "
                             f"BaoStock失败: {baostock_error}; 授权数据: {licensed_error}"
                         ) from ths_error
+            checked = self._normalize(raw, kind, name, end)
             self._write_history_cache(raw, path, start, end)
+            return checked
+        return self._normalize(raw, kind, name, end)
+
+    def _normalize(self, raw, kind, name, end):
         if raw.empty:
-            return raw
+            raise ValueError("空日线")
         rename = {}
         aliases = {
             "date": ("日期", "date"), "open": ("开盘", "开盘价", "open"),
@@ -651,7 +693,7 @@ class EastmoneyAkshareProvider:
                 out[col] = pd.to_numeric(out[col], errors="coerce")
         out = out[out["date"] <= expected_close_session(pd.Timestamp(end))]
         out = out.dropna(subset=["date", "close"]).sort_values("date").reset_index(drop=True)
-        if out["date"].duplicated().any() or (out["close"] <= 0).any():
+        if out["date"].duplicated().any() or (out["close"] <= 0).any() or out.close.isin([float("inf")]).any():
             raise ValueError(f"{kind}/{name} 历史日线日期或价格异常")
         if {"high", "low"}.issubset(out):
             invalid = (out["high"] < out["low"]) | (out["close"] > out["high"]) | (out["close"] < out["low"])
@@ -663,9 +705,19 @@ class EastmoneyAkshareProvider:
             raise ValueError(f"{kind}/{name} 成交额为负")
         if out.empty or out["date"].max() != expected_close_session(pd.Timestamp(end)):
             raise ValueError(f"{kind}/{name} 缺少预期收盘交易日 {expected_close_session(pd.Timestamp(end)).date()}")
+        if getattr(self, "_sessions", None) is not None:
+            observed = pd.DatetimeIndex(out["date"]).normalize()
+            required = self._sessions[self._sessions >= observed.min()][-60:]
+            gaps = required.difference(observed)
+            if len(required) < 12 or len(gaps):
+                raise ValueError(f"最近60日交易日缺口 {len(gaps)}，可核验窗口 {len(required)} 日")
         return out
 
     def get_histories(self, boards: pd.DataFrame, start: str, end: str, max_workers: int = 8) -> FetchResult:
+        import exchange_calendars as xcals
+        day = expected_close_session(pd.Timestamp(end))
+        self._sessions = pd.DatetimeIndex(xcals.get_calendar("XSHG").sessions_in_range(
+            day-pd.Timedelta(days=100), day)).tz_localize(None).normalize()
         histories: dict[tuple[str, str], pd.DataFrame] = {}
         failures: list[dict[str, str]] = []
         rows = boards[["kind", "code", "name"]].to_dict("records")
@@ -676,13 +728,15 @@ class EastmoneyAkshareProvider:
         probes = [r for r in uncached if (str(r["kind"]),str(r["code"])) not in getattr(self,"_ths_only_keys",set())]
         if probes and self._eastmoney_history_available is None:
             probe_errors = []
-            for probe in probes[:3]:
+            # Spread probes across categories. An individual late board is not an endpoint outage.
+            for probe in probes[::max(1,len(probes)//3)][:3]:
                 try:
                     raw = self._direct_history(str(probe["code"]), start, end)
                     if raw.empty:
                         raise RuntimeError("端点返回空日线")
                     if not self._raw_has_expected_session(raw, end):
                         raise RuntimeError("端点缺少预期收盘交易日")
+                    self._normalize(raw,probe["kind"],probe["name"],end)
                     self._eastmoney_history_available = True
                     self._write_history_cache(raw, self._history_path(str(probe["kind"]), str(probe["code"]), str(probe["name"])), start, end)
                     LOG.info("东方财富板块日线端点可用")
@@ -690,8 +744,9 @@ class EastmoneyAkshareProvider:
                 except Exception as exc:
                     probe_errors.append(exc)
             if self._eastmoney_history_available is not True:
-                self._eastmoney_history_available = False
-                LOG.warning("东方财富板块日线连续 %d 次探测失败，切换备用源: %s", len(probe_errors), probe_errors[-1])
+                self._eastmoney_history_available = any(
+                    any(word in str(e) for word in ("预期收盘","交易日缺口","OHLC")) for e in probe_errors)
+                LOG.warning("东方财富板块日线连续 %d 次探测失败，准备备用源: %s", len(probe_errors), probe_errors[-1])
                 for kind in boards["kind"].astype(str).unique():
                     try:
                         self._load_ths_map(kind)
